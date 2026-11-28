@@ -186,7 +186,7 @@ final class MenuBarCanvasView: NSView {
         CATransaction.setDisableActions(true)
         applyContentsScale(newScale)
         if let srcImg = sourceArtNSImage {
-            let isDark = lastFallbackIsDark ?? (effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua)
+            let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
             let resolvedColor = isDark ? NSColor.white : NSColor(white: 0.1, alpha: 1.0)
             currArtLayer.contents = lastArtIsFallback
                 ? rasterizeTemplateImage(srcImg, tintColor: resolvedColor, size: NSSize(width: 20, height: 20), scale: newScale)
@@ -431,17 +431,18 @@ final class MenuBarCanvasView: NSView {
         }
 
         // Ensure fallback play.fill symbol updates tint if system appearance switches light <-> dark
+        var updatedFallbackCG: CGImage? = nil
         if lastArtIsFallback && lastFallbackIsDark != isDark, let fallbackImg = sourceArtNSImage {
-            let tinted = rasterizeTemplateImage(fallbackImg, tintColor: primaryColor, size: NSSize(width: 20, height: 20), scale: backingScale)
+            updatedFallbackCG = rasterizeTemplateImage(fallbackImg, tintColor: primaryColor, size: NSSize(width: 20, height: 20), scale: backingScale)
             lastFallbackIsDark = isDark
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            currArtLayer.contents = tinted
-            CATransaction.commit()
         }
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+        if let cg = updatedFallbackCG {
+            currArtLayer.contents = cg
+            currArtLayer.contentsScale = backingScale
+        }
         if stripLayer.superlayer == nil {
             self.layer?.addSublayer(stripLayer)
         }
@@ -485,6 +486,7 @@ final class MenuBarCanvasView: NSView {
                 lastIsDark = isDark
                 lastRasterizedScale = backingScale
             } else if (themeChanged || scaleChanged) {
+                outgoingSlot.clear()
                 if !isInterlude {
                     if let (cgImg, sz) = newlyRasterized {
                         activeSlot.apply(cgImage: cgImg, size: sz, scale: backingScale)
@@ -568,10 +570,10 @@ final class MenuBarCanvasView: NSView {
             // Sparkles (10 GPU shape layers, zero CPU blur)
             if isSparkling {
                 let textW = textSize.width
-                var seed = abs(currentLineText.hashValue)
+                var seed = UInt64(bitPattern: Int64(currentLineText.hashValue))
                 func randomFloat() -> CGFloat {
                     seed = (seed &* 1664525) &+ 1013904223
-                    return CGFloat(abs(seed) % 1000) / 1000.0
+                    return CGFloat(seed % 1000) / 1000.0
                 }
                 let primaryCG = primaryColor.cgColor
                 for spLayer in sparkleLayers {

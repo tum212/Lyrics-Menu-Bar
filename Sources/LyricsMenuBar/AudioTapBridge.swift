@@ -5,17 +5,21 @@ import CoreAudio
 import CoreHaptics
 import Darwin
 import Foundation
+import os
 
-// MARK: - Lock-Protected Real-Time Audio State (macOS 13+ Compatible)
+// MARK: - Lock-Protected Real-Time Audio State (OSAllocatedUnfairLock, macOS 13+ Safe)
 
 private final class AudioRTState: @unchecked Sendable {
-    private var lock = os_unfair_lock()
+    struct State {
+        var sampleRate: Float = 44100.0
+        var hapticIntensity: Int32 = 0
+        var isFloatPCM: Bool = true
+        var isActive: Bool = false
+    }
+
+    private let lock = OSAllocatedUnfairLock(initialState: State())
     let audioHandle: OpaquePointer
     let hapticsHandle: OpaquePointer
-    private var _sampleRate: Float = 44100.0
-    private var _hapticIntensity: Int32 = 0
-    private var _isFloatPCM: Bool = true
-    private var _isActive: Bool = false
 
     init(audioHandle: OpaquePointer, hapticsHandle: OpaquePointer) {
         self.audioHandle = audioHandle
@@ -23,35 +27,30 @@ private final class AudioRTState: @unchecked Sendable {
     }
 
     func setSampleRate(_ sr: Float) {
-        os_unfair_lock_lock(&lock)
-        _sampleRate = sr
-        os_unfair_lock_unlock(&lock)
+        lock.withLock { $0.sampleRate = sr }
     }
 
     func setHapticIntensity(_ intensity: Int32) {
-        os_unfair_lock_lock(&lock)
-        _hapticIntensity = intensity
-        os_unfair_lock_unlock(&lock)
+        lock.withLock { $0.hapticIntensity = intensity }
     }
 
     func setStreamConfig(isFloatPCM: Bool, isActive: Bool) {
-        os_unfair_lock_lock(&lock)
-        _isFloatPCM = isFloatPCM
-        _isActive = isActive
-        os_unfair_lock_unlock(&lock)
+        lock.withLock {
+            $0.isFloatPCM = isFloatPCM
+            $0.isActive = isActive
+        }
     }
 
     func setActive(_ active: Bool) {
-        os_unfair_lock_lock(&lock)
-        _isActive = active
-        os_unfair_lock_unlock(&lock)
+        lock.withLock { $0.isActive = active }
     }
 
+    /// Non-blocking snapshot for CoreAudio real-time thread (avoids priority inversion)
     func snapshot() -> (sampleRate: Float, hapticIntensity: Int32, isFloatPCM: Bool, isActive: Bool) {
-        os_unfair_lock_lock(&lock)
-        let res = (_sampleRate, _hapticIntensity, _isFloatPCM, _isActive)
-        os_unfair_lock_unlock(&lock)
-        return res
+        if let st = lock.withLockIfAvailable({ $0 }) {
+            return (st.sampleRate, st.hapticIntensity, st.isFloatPCM, st.isActive)
+        }
+        return (44100.0, 0, true, false)
     }
 }
 
@@ -248,21 +247,32 @@ private enum AudioProcessInspector {
         var matched = [AudioObjectID]()
         var seen = Set<AudioObjectID>()
 
+        let lowerTargets = Set(targetBundleIDs.map { $0.lowercased() })
+        let lowerPrefixes = helperPrefixes.map { $0.lowercased() }
+        let isSafariTarget = (descriptor?.id == "com.apple.Safari")
+
         for objID in allObjects {
             let p = pid(forProcessObject: objID)
             let objBID = self.bundleID(forProcessObject: objID) ?? ""
+            let lowerObjBID = objBID.lowercased()
 
             var isMatch = false
             if p > 0 && isDescendant(p, ofAny: rootPIDs) {
                 isMatch = true
-            } else if !objBID.isEmpty {
-                if targetBundleIDs.contains(objBID) {
+            } else if !lowerObjBID.isEmpty {
+                if lowerTargets.contains(lowerObjBID) {
                     isMatch = true
-                } else if helperPrefixes.contains(where: { objBID.hasPrefix($0) }) {
-                    // For Safari WebKit GPU/WebContent helpers, only attach if Safari is running
+                } else if lowerPrefixes.contains(where: { lowerObjBID.hasPrefix($0) }) {
                     if !rootPIDs.isEmpty {
                         isMatch = true
                     }
+                }
+            }
+            // Safari WebKit.GPU / WebKit.WebContent XPC helpers have ppid == 1 and often empty bundleID
+            if !isMatch && isSafariTarget && !rootPIDs.isEmpty && p > 0 {
+                let combined = processName(of: p) + " " + executablePath(of: p)
+                if combined.contains("WebKit.GPU") || combined.contains("WebKit.WebContent") || combined.contains("Safari") {
+                    isMatch = true
                 }
             }
 
@@ -326,6 +336,22 @@ private enum AudioProcessInspector {
     @available(macOS 14.2, *)
     static func isRunningAnyAudio(processObject objID: AudioObjectID) -> Bool {
         if isRunningOutput(processObject: objID) { return true }
+        // Exclude microphone-only input processes (e.g. Zoom/Meet/Discord) so paused music tabs aren't marked Playing
+        var inAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioProcessPropertyIsRunningInput,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var runningInput: UInt32 = 0
+        var inSize = UInt32(MemoryLayout<UInt32>.size)
+        if AudioObjectGetPropertyData(objID, &inAddr, 0, nil, &inSize, &runningInput) == noErr && runningInput != 0 {
+            return false
+        }
+        // Only allow kAudioProcessPropertyIsRunning fallback for Safari WebKit.GPU XPC helpers
+        let p = pid(forProcessObject: objID)
+        guard p > 0 else { return false }
+        let pName = processName(of: p)
+        guard pName.contains("WebKit.GPU") || pName.contains("WebKit.WebContent") else { return false }
         var addr = AudioObjectPropertyAddress(
             mSelector: kAudioProcessPropertyIsRunning,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -480,6 +506,28 @@ public final class AudioTapBridge: NSObject, @unchecked Sendable {
             }
         }
         observers.append(obs2)
+
+        // Rebuild tap cleanly on AirPods / Bluetooth / USB DAC default-output route switch
+        var defOutAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        let routeBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            guard let self, self.desiredRunning else { return }
+            self.generation &+= 1
+            let g = self.generation
+            self.teardownHALResources()
+            self.retryAttempt = 0
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, self.desiredRunning, self.generation == g else { return }
+                self.setupHALTapIfNeeded(expectedGen: g)
+            }
+            self.retryWorkItem?.cancel()
+            self.retryWorkItem = work
+            self.halQueue.asyncAfter(deadline: .now() + 0.35, execute: work)
+        }
+        _ = AudioObjectAddPropertyListenerBlock(AudioObjectID(kAudioObjectSystemObject), &defOutAddr, halQueue, routeBlock)
     }
 
     /// Public, permission-free query of which bundle IDs are currently outputting audio via CoreAudio.
@@ -543,12 +591,14 @@ public final class AudioTapBridge: NSObject, @unchecked Sendable {
 
     @MainActor
     public func retarget(bundleID: String) {
-        guard !bundleID.isEmpty, bundleID != currentTargetBundleID else { return }
+        guard !bundleID.isEmpty else { return }
+        if bundleID == currentTargetBundleID && isRunning { return }
         currentTargetBundleID = bundleID
         let shouldBeRunning = isRunning
         halQueue.async { [weak self] in
             guard let self else { return }
             self.desiredBundleID = bundleID
+            if self.ioProcID != nil && self.activeBundleID == bundleID { return }
             if self.desiredRunning || shouldBeRunning {
                 self.retryAttempt = 0
                 self.generation &+= 1
@@ -725,7 +775,10 @@ public final class AudioTapBridge: NSObject, @unchecked Sendable {
         var newTapID: AudioObjectID = 0
         let tapStatus = AudioHardwareCreateProcessTap(desc, &newTapID)
         guard tapStatus == noErr, newTapID != 0 else {
-            if tapStatus != noErr {
+            // Retry on transient bad-object / not-ready errors (e.g. XPC helper exited mid-setup) instead of popping permission alert
+            if tapStatus == kAudioHardwareBadObjectError || tapStatus == kAudioHardwareNotReadyError {
+                scheduleRetry(expectedGen: expectedGen)
+            } else if tapStatus != noErr {
                 DispatchQueue.main.async { [weak self] in
                     MainActor.assumeIsolated {
                         self?.showPermissionAlert()
@@ -744,6 +797,7 @@ public final class AudioTapBridge: NSObject, @unchecked Sendable {
         guard let tapUID = AudioProcessInspector.readCFStringProperty(objectID: newTapID, address: &uidAddr),
               !tapUID.isEmpty else {
             teardownHALResources()
+            scheduleRetry(expectedGen: expectedGen)
             return
         }
 
@@ -799,8 +853,9 @@ public final class AudioTapBridge: NSObject, @unchecked Sendable {
         }
 
         // Listen for sample-rate changes (e.g. AirPods HFP 16 kHz <-> 48 kHz) & device teardown
+        let expectedAggID = aggregateID
         let srBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            guard let self, self.aggregateDeviceID != 0 else { return }
+            guard let self, self.aggregateDeviceID == expectedAggID, expectedAggID != 0 else { return }
             var sr: Float64 = 44100.0
             var sz = UInt32(MemoryLayout<Float64>.size)
             var addr = AudioObjectPropertyAddress(
@@ -808,7 +863,7 @@ public final class AudioTapBridge: NSObject, @unchecked Sendable {
                 mScope: kAudioObjectPropertyScopeGlobal,
                 mElement: kAudioObjectPropertyElementMain
             )
-            if AudioObjectGetPropertyData(self.aggregateDeviceID, &addr, 0, nil, &sz, &sr) == noErr, sr >= 8000 {
+            if AudioObjectGetPropertyData(expectedAggID, &addr, 0, nil, &sz, &sr) == noErr, sr >= 8000 {
                 self.rtState.setSampleRate(Float(sr))
             }
         }
@@ -822,7 +877,7 @@ public final class AudioTapBridge: NSObject, @unchecked Sendable {
             mElement: kAudioObjectPropertyElementMain
         )
         let aliveBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
-            guard let self, self.aggregateDeviceID != 0 else { return }
+            guard let self, self.aggregateDeviceID == expectedAggID, expectedAggID != 0 else { return }
             var alive: UInt32 = 1
             var sz = UInt32(MemoryLayout<UInt32>.size)
             var addr = AudioObjectPropertyAddress(
@@ -830,7 +885,7 @@ public final class AudioTapBridge: NSObject, @unchecked Sendable {
                 mScope: kAudioObjectPropertyScopeGlobal,
                 mElement: kAudioObjectPropertyElementMain
             )
-            if AudioObjectGetPropertyData(self.aggregateDeviceID, &addr, 0, nil, &sz, &alive) == noErr, alive == 0 {
+            if AudioObjectGetPropertyData(expectedAggID, &addr, 0, nil, &sz, &alive) == noErr, alive == 0 {
                 self.generation &+= 1
                 let g = self.generation
                 self.teardownHALResources()
@@ -847,6 +902,7 @@ public final class AudioTapBridge: NSObject, @unchecked Sendable {
         let ioStatus = AudioDeviceCreateIOProcID(aggregateID, rustTapIOProc, clientData, &newIOProcID)
         guard ioStatus == noErr, let validIOProcID = newIOProcID else {
             teardownHALResources()
+            scheduleRetry(expectedGen: expectedGen)
             return
         }
         self.ioProcID = validIOProcID
@@ -856,9 +912,16 @@ public final class AudioTapBridge: NSObject, @unchecked Sendable {
         if startStatus == noErr {
             self.activeBundleID = targetBID
             self.retryAttempt = 0
+            let capturedGen = expectedGen
             DispatchQueue.main.async { [weak self] in
                 MainActor.assumeIsolated {
-                    self?.isRunning = true
+                    guard let self else { return }
+                    self.halQueue.async { [weak self] in
+                        guard let self, self.generation == capturedGen, self.desiredRunning else { return }
+                        DispatchQueue.main.async {
+                            MainActor.assumeIsolated { self.isRunning = true }
+                        }
+                    }
                 }
             }
         } else {

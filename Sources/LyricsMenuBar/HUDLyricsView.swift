@@ -4,7 +4,7 @@ import QuartzCore
 // MARK: - Zero-SwiftUI 60 FPS Virtualized CALayer HUD Lyrics Stream
 
 @MainActor
-final class HUDLyricsView: NSView {
+final class HUDLyricsView: NSView, NSMenuDelegate {
     private struct WordSpanLayout {
         let startTime: Double
         let endTime: Double
@@ -126,6 +126,8 @@ final class HUDLyricsView: NSView {
 
     // Cached preferences (zero per-frame UserDefaults reads)
     private var cachedFocusMode: Bool = true
+    private var cachedIsDark: Bool = true
+    nonisolated(unsafe) private var prefObserverToken: NSObjectProtocol?
 
     // Hover & Tracking
     private var isViewportHovered: Bool = false
@@ -151,6 +153,9 @@ final class HUDLyricsView: NSView {
     }
 
     deinit {
+        if let tok = prefObserverToken {
+            NotificationCenter.default.removeObserver(tok)
+        }
         NotificationCenter.default.removeObserver(self)
     }
 
@@ -179,7 +184,7 @@ final class HUDLyricsView: NSView {
         emptyLabelLayer.font = NSFont.systemFont(ofSize: 16, weight: .medium)
         emptyLabelLayer.fontSize = 16
         emptyLabelLayer.alignmentMode = .center
-        emptyLabelLayer.foregroundColor = NSColor.white.withAlphaComponent(0.65).cgColor
+        emptyLabelLayer.foregroundColor = HUDDesignTokens.primaryInk(isDark: isDarkAppearance, alpha: 0.65).cgColor
         emptyLabelLayer.contentsScale = backingScale
         emptyLabelLayer.isHidden = false
         layer?.addSublayer(emptyLabelLayer)
@@ -190,14 +195,30 @@ final class HUDLyricsView: NSView {
             rowSlots.append(slot)
         }
 
+        cachedIsDark = isDarkAppearance
+
         let nc = NotificationCenter.default
-        nc.addObserver(self, selector: #selector(handlePrefsChanged), name: UserDefaults.didChangeNotification, object: nil)
+        prefObserverToken = nc.addObserver(forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handlePrefsChanged()
+            }
+        }
         nc.addObserver(self, selector: #selector(handlePrefsChanged), name: Notification.Name("UltraLightModeChanged"), object: nil)
         nc.addObserver(self, selector: #selector(handlePlaybackSeek), name: LyricsCoreEngine.playbackDidSeekNotification, object: nil)
     }
 
+    override var mouseDownCanMoveWindow: Bool { false }
+
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
         true
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        SettingsMenuController.beginModalPresentation()
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        SettingsMenuController.endModalPresentation()
     }
 
     @objc private func handlePrefsChanged() {
@@ -214,11 +235,29 @@ final class HUDLyricsView: NSView {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         updateBackingScale()
+        syncAppearanceIfNeeded(force: true)
     }
 
     override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
         updateBackingScale()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        syncAppearanceIfNeeded(force: false)
+    }
+
+    private func syncAppearanceIfNeeded(force: Bool) {
+        let dark = isDarkAppearance
+        guard force || dark != cachedIsDark else { return }
+        cachedIsDark = dark
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        emptyLabelLayer.foregroundColor = HUDDesignTokens.primaryInk(isDark: dark, alpha: 0.65).cgColor
+        CATransaction.commit()
+        purgeImageCache()
+        renderNow(force: true)
     }
 
     private func updateBackingScale() {
@@ -622,13 +661,20 @@ final class HUDLyricsView: NSView {
             }
         }
 
+        let isDark = isDarkAppearance
+        if isDark != cachedIsDark {
+            cachedIsDark = isDark
+            emptyLabelLayer.foregroundColor = HUDDesignTokens.primaryInk(isDark: isDark, alpha: 0.65).cgColor
+            purgeImageCache()
+        }
+        let inkColor = HUDDesignTokens.primaryInk(isDark: isDark, alpha: 1.0)
         for rIdx in visibleIndices {
             let row = rows[rIdx]
             let font = Self.makeFont(isBgVocal: row.isBgVocal)
             for (subIdx, sub) in row.subLines.enumerated() {
-                let key = "\(row.lineId)_\(subIdx)_\(Int(row.totalHeight))"
+                let key = "\(row.lineId)_\(subIdx)_\(Int(row.totalHeight))_\(isDark ? 1 : 0)"
                 if imageCache[key] == nil {
-                    if let cg = rasterizeHUDLine(sub.text, width: sub.width, height: sub.height, font: font, scale: backingScale) {
+                    if let cg = rasterizeHUDLine(sub.text, width: sub.width, height: sub.height, font: font, color: inkColor, scale: backingScale) {
                         imageCache[key] = cg
                     }
                 }
@@ -664,15 +710,15 @@ final class HUDLyricsView: NSView {
 
             let dimAlpha: Float
             if isUnsynced {
-                dimAlpha = (rIdx == hoveredRowIndex) ? 1.0 : (isViewportHovered ? 0.90 : 0.85)
+                dimAlpha = (rIdx == hoveredRowIndex) ? 1.0 : (isViewportHovered ? 0.90 : 0.86)
             } else if isActive {
-                dimAlpha = 0.35
+                dimAlpha = isDark ? 0.36 : 0.40
             } else if isRowHovered {
-                dimAlpha = 0.78
+                dimAlpha = 0.80
             } else if isPast {
-                dimAlpha = focusMode ? 0.22 : 0.42
+                dimAlpha = focusMode ? (isDark ? 0.24 : 0.30) : (isDark ? 0.44 : 0.50)
             } else {
-                dimAlpha = focusMode ? 0.42 : 0.68
+                dimAlpha = focusMode ? (isDark ? 0.44 : 0.52) : (isDark ? 0.70 : 0.74)
             }
 
             slot.ensureSubSlots(row.subLines.count, scale: backingScale)
@@ -696,7 +742,7 @@ final class HUDLyricsView: NSView {
                 subSlot.dimLayer.frame = CGRect(x: 0, y: 0, width: texW, height: sub.height)
                 subSlot.litLayer.frame = CGRect(x: 0, y: 0, width: texW, height: sub.height)
 
-                let cacheKey = "\(row.lineId)_\(subIdx)_\(Int(row.totalHeight))"
+                let cacheKey = "\(row.lineId)_\(subIdx)_\(Int(row.totalHeight))_\(isDark ? 1 : 0)"
                 if subSlot.cachedKey != cacheKey, let cgImg = imageCache[cacheKey] {
                     subSlot.cachedKey = cacheKey
                     subSlot.dimLayer.contents = cgImg
@@ -753,11 +799,11 @@ final class HUDLyricsView: NSView {
                         subSlot.litLayer.isHidden = false
                         subSlot.litLayer.opacity = 1.0
                         subSlot.maskContainer.position = CGPoint(x: leadX, y: 0)
-                        if !isUltraLight && (isRowSinging || isRowSung) {
+                        if isDark && !isUltraLight && (isRowSinging || isRowSung) {
                             subSlot.litLayer.shadowColor = NSColor.white.cgColor
                             subSlot.litLayer.shadowOffset = .zero
-                            subSlot.litLayer.shadowOpacity = isRowSinging ? 0.60 : 0.30
-                            subSlot.litLayer.shadowRadius = isRowSinging ? 5.0 : 2.8
+                            subSlot.litLayer.shadowOpacity = isRowSinging ? 0.55 : 0.26
+                            subSlot.litLayer.shadowRadius = isRowSinging ? 4.5 : 2.5
                         } else {
                             subSlot.litLayer.shadowOpacity = 0.0
                         }
@@ -822,6 +868,16 @@ final class HUDLyricsView: NSView {
     }
 
     private func updateHoveredRow(with event: NSEvent) {
+        // Ignore hover when pointer is over overlapping sibling controls (offsetPill, topControlsContainer)
+        if let contentView = window?.contentView,
+           let hit = contentView.hitTest(event.locationInWindow),
+           hit !== self && !hit.isDescendant(of: self) {
+            if hoveredRowIndex != -1 {
+                hoveredRowIndex = -1
+                renderNow()
+            }
+            return
+        }
         let pt = convert(event.locationInWindow, from: nil)
         let idx = rowIndex(at: pt)
         let canClickRow = (idx >= 0 && !isUnsynced)
@@ -849,7 +905,6 @@ final class HUDLyricsView: NSView {
         if eng.activeCapabilities.contains(.canSeek) && !optionHeld {
             manualScrollUntil = 0
             onSeek?(idx, lines[idx])
-            snapScrollToActive()
             renderNow()
         } else {
             onNonSeekableLineClick?(idx, lines[idx], optionHeld)
@@ -868,6 +923,8 @@ final class HUDLyricsView: NSView {
         let eng = LyricsCoreEngine.shared
         let m = NSMenu()
         m.autoenablesItems = false
+        m.delegate = self
+        m.appearance = NSApp.effectiveAppearance
 
         let copyLine = NSMenuItem(title: "Copy Lyric Line", action: #selector(ctxCopyLine), keyEquivalent: "")
         copyLine.target = self
@@ -950,7 +1007,7 @@ final class HUDLyricsView: NSView {
 
     // MARK: - Direct CGContext Line Rasterizer
 
-    private func rasterizeHUDLine(_ text: String, width: CGFloat, height: CGFloat, font: NSFont, scale: CGFloat) -> CGImage? {
+    private func rasterizeHUDLine(_ text: String, width: CGFloat, height: CGFloat, font: NSFont, color: NSColor, scale: CGFloat) -> CGImage? {
         let safeW = ceil(width) + 4.0
         guard safeW > 4.0, height > 2.0 else { return nil }
         let pxW = max(1, Int(ceil(safeW * scale)))
@@ -985,7 +1042,7 @@ final class HUDLyricsView: NSView {
 
         let attrs: [NSAttributedString.Key: Any] = [
             .font: font,
-            .foregroundColor: NSColor.white
+            .foregroundColor: color
         ]
         let sz = (text as NSString).size(withAttributes: attrs)
         let drawY = max(0, (height - sz.height) / 2.0)

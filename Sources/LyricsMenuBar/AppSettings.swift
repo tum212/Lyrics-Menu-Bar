@@ -20,14 +20,14 @@ public enum AppCapabilities {
 }
 
 public enum GlassStylePreset: String, Sendable {
-    /// Native macOS 26 Liquid Glass (.regular) + Glasswork smoky tint & dual-angle specular rim
-    case regular = "regular"
-    /// Native macOS 26 Liquid Glass (.clear) + Glasswork clear optics & contrast-safe scrim
+    /// Native macOS 26 Control Center Crystal-Clear Liquid Glass (.clear, untinted)
     case clear = "clear"
+    /// Native macOS 26 Regular Frosted Liquid Glass (.regular, untinted)
+    case regular = "regular"
 
     public static var current: GlassStylePreset {
-        let raw = UserDefaults.standard.string(forKey: AppSettingKey.glassStyle) ?? "regular"
-        return GlassStylePreset(rawValue: raw) ?? .regular
+        let raw = UserDefaults.standard.string(forKey: AppSettingKey.glassStyle) ?? "clear"
+        return GlassStylePreset(rawValue: raw) ?? .clear
     }
 }
 
@@ -72,34 +72,60 @@ public enum HUDDesignTokens {
         activeProfile == .macOS26LiquidGlass ? 6.0 : 5.0
     }
 
-    /// Glasswork smoky dark tint base: rgb(30, 30, 34) (#1e1e22)
-    public static func smokyGlassTint(alpha: CGFloat, albumAccent: NSColor? = nil) -> NSColor {
-        let baseR: CGFloat = 30.0 / 255.0
-        let baseG: CGFloat = 30.0 / 255.0
-        let baseB: CGFloat = 34.0 / 255.0
+    /// Adaptive Glasswork glass tint (dark #1e1e22 in Dark Mode; clean white #F5F5F8 in Light Mode)
+    public static func adaptiveGlassTint(alpha: CGFloat, isDark: Bool, albumAccent: NSColor? = nil) -> NSColor {
+        let baseR: CGFloat = isDark ? (30.0 / 255.0) : (245.0 / 255.0)
+        let baseG: CGFloat = isDark ? (30.0 / 255.0) : (245.0 / 255.0)
+        let baseB: CGFloat = isDark ? (34.0 / 255.0) : (248.0 / 255.0)
         guard let accent = albumAccent?.usingColorSpace(.sRGB) else {
             return NSColor(srgbRed: baseR, green: baseG, blue: baseB, alpha: alpha)
         }
-        // Subtle 10% ambient album-color blend — preserves 4.5:1+ WCAG legibility
-        let mix: CGFloat = 0.10
+        let mix: CGFloat = isDark ? 0.08 : 0.05
         let r = baseR * (1.0 - mix) + accent.redComponent * mix
         let g = baseG * (1.0 - mix) + accent.greenComponent * mix
         let b = baseB * (1.0 - mix) + accent.blueComponent * mix
         return NSColor(srgbRed: r, green: g, blue: b, alpha: alpha)
     }
+
+    /// Primary adaptive ink color (luminous white in Dark Mode, crisp charcoal in Light Mode)
+    public static func primaryInk(isDark: Bool, alpha: CGFloat = 1.0) -> NSColor {
+        isDark
+            ? NSColor(srgbRed: 1.0, green: 1.0, blue: 1.0, alpha: alpha)
+            : NSColor(srgbRed: 0.07, green: 0.07, blue: 0.09, alpha: alpha)
+    }
+
+    /// Secondary adaptive ink color
+    public static func secondaryInk(isDark: Bool, alpha: CGFloat = 0.68) -> NSColor {
+        isDark
+            ? NSColor(srgbRed: 0.94, green: 0.94, blue: 0.98, alpha: alpha)
+            : NSColor(srgbRed: 0.16, green: 0.16, blue: 0.20, alpha: alpha)
+    }
+}
+
+extension NSView {
+    /// Live dark/light mode state matching the window & system effectiveAppearance
+    var isDarkAppearance: Bool {
+        effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+    }
 }
 
 public enum AppPerformance {
-    /// Hardware & OS-aware default: Auto-ON for Intel Macs (x86_64), macOS 13, or Low Power Mode
-    public static var defaultUltraLightMode: Bool {
+    /// True strictly on legacy hardware or macOS 13 (never triggered by temporary Low Power Mode)
+    public static var isLegacyHardwareOrOS: Bool {
         #if arch(x86_64)
         return true
         #else
         if #available(macOS 14.2, *) {
-            return ProcessInfo.processInfo.isLowPowerModeEnabled
+            return false
         }
         return true
         #endif
+    }
+
+    /// Hardware & OS-aware default: Auto-ON for Intel Macs (x86_64), macOS 13, or Low Power Mode
+    public static var defaultUltraLightMode: Bool {
+        if isLegacyHardwareOrOS { return true }
+        return ProcessInfo.processInfo.isLowPowerModeEnabled
     }
 
     /// Live runtime Ultra-Light Mode flag (user toggleable in Settings; follows Low Power Mode dynamically when unset)
@@ -152,7 +178,7 @@ public enum AppDefaults {
 
         // Intentionally omit `ultraLightMode` from register(defaults:) so runtime Low Power Mode changes work dynamically
         UserDefaults.standard.register(defaults: [
-            AppSettingKey.glassStyle: GlassStylePreset.regular.rawValue,
+            AppSettingKey.glassStyle: GlassStylePreset.clear.rawValue,
             AppSettingKey.lyricsFocusMode: true,
             AppSettingKey.lyricsMaxWidth: 200,
             AppSettingKey.showLyrics: true,
@@ -173,14 +199,20 @@ public enum AppDefaults {
             UserDefaults.standard.set(0, forKey: AppSettingKey.hapticIntensity)
         }
 
-        // One-time auto-tuning for Intel / macOS 13 machines upgrading from older builds
-        if defaultUltraLight && !UserDefaults.standard.bool(forKey: "ultraLightAutoTuned_b56") {
+        // One-time auto-tuning strictly for Intel / macOS 13 machines (NEVER permanently lock Apple Silicon on Low Power Mode!)
+        if AppPerformance.isLegacyHardwareOrOS && !UserDefaults.standard.bool(forKey: "ultraLightAutoTuned_b56") {
             UserDefaults.standard.set(true, forKey: AppSettingKey.ultraLightMode)
             UserDefaults.standard.set(false, forKey: AppSettingKey.specularEdgeEnabled)
             if !supportsTap {
                 UserDefaults.standard.set(0, forKey: AppSettingKey.waveformBars)
             }
             UserDefaults.standard.set(true, forKey: "ultraLightAutoTuned_b56")
+        }
+
+        // One-time v3.0 migration: upgrade v2.2 "regular" default to Control Center Crystal Clear on macOS 26+
+        if AppCapabilities.supportsLiquidGlass && !UserDefaults.standard.bool(forKey: "glassStyleV3Migrated") {
+            UserDefaults.standard.set(GlassStylePreset.clear.rawValue, forKey: AppSettingKey.glassStyle)
+            UserDefaults.standard.set(true, forKey: "glassStyleV3Migrated")
         }
     }
 }

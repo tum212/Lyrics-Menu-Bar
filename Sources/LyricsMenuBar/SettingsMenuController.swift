@@ -29,6 +29,7 @@ final class SettingsMenuController: NSObject {
     private func makeMenu(title: String = "") -> NSMenu {
         let m = NSMenu(title: title)
         m.autoenablesItems = false
+        m.appearance = NSApp.effectiveAppearance
         return m
     }
 
@@ -113,11 +114,12 @@ final class SettingsMenuController: NSObject {
 
         menu.addItem(.separator())
 
-        let quitItem = NSMenuItem(title: "Quit LyricsMenuBar", action: #selector(quit), keyEquivalent: "")
+        let quitItem = NSMenuItem(title: "Quit Lyrics Menu Bar", action: #selector(quit), keyEquivalent: "")
         quitItem.target = self
         menu.addItem(quitItem)
 
-        let pt = NSPoint(x: sender.bounds.minX, y: sender.bounds.minY - 4)
+        let y = sender.isFlipped ? sender.bounds.maxY + 4 : sender.bounds.minY - 4
+        let pt = NSPoint(x: sender.bounds.minX, y: y)
         Self.beginModalPresentation()
         defer { Self.endModalPresentation() }
         menu.popUp(positioning: nil, at: pt, in: sender)
@@ -310,19 +312,19 @@ final class SettingsMenuController: NSObject {
             let glassStyleItem = NSMenuItem(title: "Liquid Glass Style", action: nil, keyEquivalent: "")
             let glassStyleMenu = makeMenu(title: "Liquid Glass Style")
 
-            let regularItem = NSMenuItem(title: "Regular (Recommended)", action: #selector(setGlassStyle(_:)), keyEquivalent: "")
-            regularItem.target = self
-            regularItem.representedObject = GlassStylePreset.regular.rawValue
-            regularItem.isEnabled = !isUltraLight
-            regularItem.state = (!isUltraLight && currentStyle == .regular) ? .on : .off
-            glassStyleMenu.addItem(regularItem)
-
-            let clearItem = NSMenuItem(title: "Clear Glass (Glasswork)", action: #selector(setGlassStyle(_:)), keyEquivalent: "")
+            let clearItem = NSMenuItem(title: "Crystal Clear (Control Center)", action: #selector(setGlassStyle(_:)), keyEquivalent: "")
             clearItem.target = self
             clearItem.representedObject = GlassStylePreset.clear.rawValue
             clearItem.isEnabled = !isUltraLight
             clearItem.state = (!isUltraLight && currentStyle == .clear) ? .on : .off
             glassStyleMenu.addItem(clearItem)
+
+            let regularItem = NSMenuItem(title: "Regular Frosted", action: #selector(setGlassStyle(_:)), keyEquivalent: "")
+            regularItem.target = self
+            regularItem.representedObject = GlassStylePreset.regular.rawValue
+            regularItem.isEnabled = !isUltraLight
+            regularItem.state = (!isUltraLight && currentStyle == .regular) ? .on : .off
+            glassStyleMenu.addItem(regularItem)
 
             glassStyleItem.submenu = glassStyleMenu
             appearanceMenu.addItem(glassStyleItem)
@@ -409,26 +411,30 @@ final class SettingsMenuController: NSObject {
         }
         audioSectionMenu.addItem(audioItem)
 
-        let waveItem = NSMenuItem(title: "Waveform Bars", action: nil, keyEquivalent: "")
-        let waveMenu = makeMenu(title: "Waveform Bars")
-        var wModes = [0, 6, 10, 14, 24, 32, 48, 128]
-        if !wModes.contains(waveformBars) {
-            wModes.append(waveformBars)
-            wModes.sort()
+        let waveItem = NSMenuItem(title: AppCapabilities.supportsAudioTap ? "Waveform Bars" : "Waveform Bars (Requires macOS 14.2+)", action: nil, keyEquivalent: "")
+        if AppCapabilities.supportsAudioTap {
+            let waveMenu = makeMenu(title: "Waveform Bars")
+            var wModes = [0, 6, 10, 14, 24, 32, 48, 128]
+            if !wModes.contains(waveformBars) {
+                wModes.append(waveformBars)
+                wModes.sort()
+            }
+            for bars in wModes {
+                let title = bars == 0 ? "Off" : "\(bars) Bars"
+                let item = NSMenuItem(title: title, action: #selector(setWaveform(_:)), keyEquivalent: "")
+                item.target = self
+                item.tag = bars
+                item.state = waveformBars == bars ? .on : .off
+                waveMenu.addItem(item)
+            }
+            waveMenu.addItem(.separator())
+            let waveCustomItem = NSMenuItem(title: "Custom...", action: #selector(promptCustomWaveform), keyEquivalent: "")
+            waveCustomItem.target = self
+            waveMenu.addItem(waveCustomItem)
+            waveItem.submenu = waveMenu
+        } else {
+            waveItem.isEnabled = false
         }
-        for bars in wModes {
-            let title = bars == 0 ? "Off" : "\(bars) Bars"
-            let item = NSMenuItem(title: title, action: #selector(setWaveform(_:)), keyEquivalent: "")
-            item.target = self
-            item.tag = bars
-            item.state = waveformBars == bars ? .on : .off
-            waveMenu.addItem(item)
-        }
-        waveMenu.addItem(.separator())
-        let waveCustomItem = NSMenuItem(title: "Custom...", action: #selector(promptCustomWaveform), keyEquivalent: "")
-        waveCustomItem.target = self
-        waveMenu.addItem(waveCustomItem)
-        waveItem.submenu = waveMenu
         audioSectionMenu.addItem(waveItem)
 
         audioSectionItem.submenu = audioSectionMenu
@@ -447,7 +453,7 @@ final class SettingsMenuController: NSObject {
 
         if includeQuit {
             menu.addItem(.separator())
-            let quitItem = NSMenuItem(title: "Quit LyricsMenuBar", action: #selector(quit), keyEquivalent: "")
+            let quitItem = NSMenuItem(title: "Quit Lyrics Menu Bar", action: #selector(quit), keyEquivalent: "")
             quitItem.target = self
             menu.addItem(quitItem)
         }

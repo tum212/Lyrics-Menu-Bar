@@ -89,17 +89,20 @@ fn is_combining_char(c: char) -> bool {
     unicode_normalization::char::is_combining_mark(c)
 }
 
-/// Truncate cleanly at ~max_chars without slicing inside Thai/Unicode combining clusters.
+/// Truncate cleanly at ~max_chars base glyphs without slicing inside Thai/Unicode combining clusters.
 fn truncate_safe(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
+    let total_base = s.chars().filter(|&ch| !is_combining_char(ch)).count();
+    if total_base <= max_chars {
         return s.to_string();
     }
     let keep = max_chars.saturating_sub(3);
     let mut out = String::with_capacity(s.len().min(max_chars * 4));
     let mut base_count = 0usize;
+    let mut truncated = false;
     for ch in s.chars() {
         let combining = is_combining_char(ch);
         if !combining && base_count >= keep {
+            truncated = true;
             break;
         }
         out.push(ch);
@@ -107,7 +110,9 @@ fn truncate_safe(s: &str, max_chars: usize) -> String {
             base_count += 1;
         }
     }
-    out.push_str("...");
+    if truncated {
+        out.push_str("...");
+    }
     out
 }
 
@@ -151,11 +156,13 @@ impl PlaybackEngine {
         now_mono: f64,
         now_unix: f64,
     ) -> PlaybackDelta {
-        if track.name.trim().is_empty() && self.current_track.is_none() {
+        if track.name.trim().is_empty() {
             return PlaybackDelta::default();
         }
         self.consecutive_stopped_polls = 0;
 
+        let now_mono = if now_mono.is_finite() { now_mono } else { self.last_update_mono };
+        let now_unix = if now_unix.is_finite() { now_unix } else { self.track_changed_unix };
         let safe_pos = if position.is_finite() {
             position.max(0.0)
         } else {
@@ -168,7 +175,7 @@ impl PlaybackEngine {
         };
 
         let track_changed = match &self.current_track {
-            None => !track.name.trim().is_empty(),
+            None => true,
             Some(cur) => {
                 let distinct_yt_vid = cur.id.starts_with("yt:")
                     && track.id.starts_with("yt:")
@@ -182,6 +189,9 @@ impl PlaybackEngine {
 
         // Preserve previous artwork_url & non-zero duration BEFORE computing deltas
         let mut merged = track;
+        if !merged.duration.is_finite() || merged.duration < 0.0 {
+            merged.duration = 0.0;
+        }
         merged.source_id = source_id.clone();
         if !track_changed {
             if let Some(cur) = &self.current_track {
@@ -224,23 +234,24 @@ impl PlaybackEngine {
             self.last_monotonic_time = snap;
             self.playback_rate = safe_rate;
         } else {
-            // Exact clock mode with 1.5s Seek-Hold Grace Window
+            // Exact clock mode with 1.5s Seek-Hold Grace Window (rate-aware projected target)
+            let expected = if self.is_playing {
+                self.playback_position
+                    + (now_mono - self.last_update_mono).max(0.0) * self.playback_rate
+            } else {
+                self.playback_position
+            };
             let in_seek_hold = now_mono < self.seek_hold_until_mono;
-            let seek_confirmed = (safe_pos - self.seek_hold_target).abs() <= 1.5;
+            let seek_tol = 1.5 * safe_rate.max(1.0);
+            let seek_confirmed = (safe_pos - expected).abs() <= seek_tol
+                || (safe_pos - self.seek_hold_target).abs() <= seek_tol;
 
             if in_seek_hold && !seek_confirmed && !play_state_changed {
-                // Ignore stale pre-seek poll while waiting for player to settle
-                self.playback_rate = safe_rate;
+                // Ignore stale pre-seek poll while waiting for player to settle (do not mutate playback_rate retroactively)
             } else {
-                if in_seek_hold && seek_confirmed {
+                if in_seek_hold {
                     self.seek_hold_until_mono = 0.0;
                 }
-                let expected = if self.is_playing {
-                    self.playback_position
-                        + (now_mono - self.last_update_mono).max(0.0) * self.playback_rate
-                } else {
-                    self.playback_position
-                };
                 let delta = safe_pos - expected;
                 let back_tol = 0.25 * safe_rate.max(1.0);
                 let fwd_tol = 1.2 * safe_rate.max(1.0);

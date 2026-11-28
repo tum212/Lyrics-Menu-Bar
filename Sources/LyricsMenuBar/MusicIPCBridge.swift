@@ -2,6 +2,7 @@ import AppKit
 import CLyricsCore
 import CoreGraphics
 import Foundation
+import os
 
 // MARK: - Cached YouTube / YouTube Music oEmbed Metadata Resolver (Uses Rust native-tls Pool)
 
@@ -44,6 +45,9 @@ private final class YouTubeOEmbedResolver: @unchecked Sendable {
 
         guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let rawTitle = json["title"] as? String, !rawTitle.isEmpty else {
+            lock.lock()
+            failedUntil[videoID] = Date().addingTimeInterval(30.0)
+            lock.unlock()
             return nil
         }
         let rawAuthor = (json["author_name"] as? String) ?? ""
@@ -452,7 +456,12 @@ private final class OSAScriptExecutor: @unchecked Sendable {
         let isPlaying = output.atIndex(4)?.booleanValue ?? false
         guard !rawName.isEmpty else { return (nil, false) }
 
-        let cleanedFile = (rawName as NSString).deletingPathExtension
+        let knownMediaExts: Set<String> = [
+            "mp3", "m4a", "flac", "wav", "aiff", "aif", "ogg", "opus", "aac",
+            "wma", "alac", "mp4", "mkv", "mov", "webm", "avi", "m4v", "ts", "wmv"
+        ]
+        let pathExt = (rawName as NSString).pathExtension.lowercased()
+        let cleanedFile = knownMediaExts.contains(pathExt) ? (rawName as NSString).deletingPathExtension : rawName
         let parsed = WebMusicDomainParser.parseTitle(cleanedFile, appDisplayName: "VLC")
         let trackName = parsed?.trackName ?? cleanedFile
         let artistName = parsed?.artistName ?? ""
@@ -481,8 +490,27 @@ private final class OSAScriptExecutor: @unchecked Sendable {
         let url: String
         let title: String
         let service: String
-        let match: WebMusicMatch
+        let match: WebMusicMatch?
         let isActiveTab: Bool
+        let isDedicatedMusicDomain: Bool
+    }
+
+    private static func isDedicatedMusicURL(_ urlString: String) -> Bool {
+        guard let host = URLComponents(string: urlString)?.host?.lowercased() else { return false }
+        let dedicated = [
+            "music.youtube.com",
+            "open.spotify.com",
+            "music.apple.com",
+            "soundcloud.com",
+            "listen.tidal.com",
+            "tidal.com",
+            "deezer.com",
+            "play.qobuz.com",
+            "qobuz.com",
+            "music.amazon.",
+            "bandcamp.com"
+        ]
+        return dedicated.contains { host == $0 || host.hasSuffix(".\($0)") || host.contains($0) }
     }
 
     private struct BrowserJSState {
@@ -544,15 +572,17 @@ private final class OSAScriptExecutor: @unchecked Sendable {
             var vd=typeof mp.getVideoData==='function'?mp.getVideoData():null;
             if(vd){
               lv=!!vd.isLive; if(lv) cs=false;
-              var urlV=new URLSearchParams(location.search).get('v');
-              if(urlV && vd.video_id && vd.video_id!==urlV) tr=true;
+              if(host.indexOf('music.youtube.com')===-1){
+                var urlV=new URLSearchParams(location.search).get('v');
+                if(urlV && vd.video_id && vd.video_id!==urlV) tr=true;
+              }
             }
           }
         }
         if(host.indexOf('music.youtube.com')===-1){
           var gMeta=document.querySelector('meta[itemprop="genre"]');
           var g=gMeta?String(gMeta.content||''):'';
-          var hasMC=!!document.querySelector('ytd-horizontal-card-list-renderer,a[href*="music.youtube.com"]');
+          var hasMC=!!document.querySelector('#below ytd-horizontal-card-list-renderer,#below a[href*="music.youtube.com"],ytd-watch-metadata ytd-horizontal-card-list-renderer,ytd-watch-metadata a[href*="music.youtube.com"]');
           if(g && g.toLowerCase()!=='music' && !hasMC && !/topic$|vevo$/i.test(a)) nm=true;
         }
       }
@@ -569,25 +599,23 @@ private final class OSAScriptExecutor: @unchecked Sendable {
           }
         }catch(e){}
       }
-      if(!hm){
-        var media=findMedia(document);
-        var m=media.find(function(e){return !e.paused&&isFinite(e.duration)&&e.duration>0;})||media.find(function(e){return isFinite(e.duration)&&e.duration>0;})||media[0];
-        if(m){
-          p=isFinite(m.currentTime)?m.currentTime:-1;
-          d=isFinite(m.duration)?m.duration:0;
-          r=isFinite(m.playbackRate)&&m.playbackRate>0?m.playbackRate:1;
-          pa=!!m.paused; mu=!!m.muted||m.volume===0; hm=true; cs=(isFinite(d)&&d>0);
-        }
-      }
       if(!hm && host.indexOf('open.spotify.com')!==-1){
         var pe=document.querySelector('[data-testid="playback-position"]');
         var de=document.querySelector('[data-testid="playback-duration"]');
         var pb=document.querySelector('[data-testid="control-button-playpause"]');
-        p=parseClock(pe&&pe.textContent); d=parseClock(de&&de.textContent);
+        p=parseClock(pe&&pe.textContent);
+        var dRaw=String(de&&de.textContent||'').trim();
+        var dParsed=parseClock(dRaw);
+        d=(dRaw.indexOf('-')===0 && p>=0 && dParsed>=0)?(p+dParsed):dParsed;
         if(p>=0 && d>0){
           hm=true; cs=!!document.querySelector('[data-testid="progress-bar"]');
-          var lbl=(pb&&pb.getAttribute('aria-label')||'').toLowerCase();
-          pa=(lbl.indexOf('play')!==-1 && lbl.indexOf('pause')===-1);
+          var mState=navigator.mediaSession&&navigator.mediaSession.playbackState;
+          if(mState==='playing'||mState==='paused'){
+            pa=(mState!=='playing');
+          } else {
+            var lbl=(pb&&pb.getAttribute('aria-label')||'').toLowerCase();
+            pa=(lbl.indexOf('play')!==-1 && lbl.indexOf('pause')===-1);
+          }
         }
       }
       if(!hm && host.indexOf('soundcloud.com')!==-1){
@@ -596,6 +624,16 @@ private final class OSAScriptExecutor: @unchecked Sendable {
         if(sc){
           p=Number(sc.getAttribute('aria-valuenow')||-1); d=Number(sc.getAttribute('aria-valuemax')||0);
           if(p>=0 && d>0){hm=true; cs=true; pa=!(scPlay&&scPlay.classList.contains('playing'));}
+        }
+      }
+      if(!hm){
+        var media=findMedia(document);
+        var m=media.find(function(e){return !e.paused&&isFinite(e.duration)&&e.duration>0;})||media.find(function(e){return isFinite(e.duration)&&e.duration>0;})||media[0];
+        if(m){
+          p=isFinite(m.currentTime)?m.currentTime:-1;
+          d=isFinite(m.duration)?m.duration:0;
+          r=isFinite(m.playbackRate)&&m.playbackRate>0?m.playbackRate:1;
+          pa=!!m.paused; mu=!!m.muted||m.volume===0; hm=true; cs=(isFinite(d)&&d>0);
         }
       }
       return JSON.stringify({t:t,a:a,al:al,art:art,p:p,d:d,r:r,pa:pa,mu:mu,ad:ad,lv:lv,tr:tr,hm:hm,cs:cs,nm:nm});
@@ -609,6 +647,7 @@ private final class OSAScriptExecutor: @unchecked Sendable {
         stickyTab: BrowserTabHandle?
     ) -> PlayerSnapshot? {
         let isSafari = (descriptor.driver == .safariBrowser)
+        let isArc = (runningBundleID == "company.thebrowser.Browser")
         let listScript: String
         if isSafari {
             listScript = """
@@ -631,6 +670,36 @@ private final class OSAScriptExecutor: @unchecked Sendable {
                                     set n to name of t
                                     if u is not missing value then
                                         set isAct to (u is curURL)
+                                        set end of outList to {wid, tIdx, isAct, u, n}
+                                    end if
+                                end try
+                            end repeat
+                        end try
+                    end repeat
+                    return outList
+                end tell
+            end if
+            """
+        } else if isArc {
+            listScript = """
+            if application id "\(runningBundleID)" is running then
+                tell application id "\(runningBundleID)"
+                    set outList to {}
+                    repeat with w in windows
+                        try
+                            set wid to id of w
+                            set actID to ""
+                            try
+                                set actID to id of active tab of w
+                            end try
+                            set tIdx to 0
+                            repeat with t in tabs of w
+                                set tIdx to tIdx + 1
+                                try
+                                    set u to URL of t
+                                    set n to title of t
+                                    if u is not missing value then
+                                        set isAct to ((id of t) is actID)
                                         set end of outList to {wid, tIdx, isAct, u, n}
                                     end if
                                 end try
@@ -684,8 +753,20 @@ private final class OSAScriptExecutor: @unchecked Sendable {
             let url = item.atIndex(4)?.stringValue ?? ""
             let title = item.atIndex(5)?.stringValue ?? ""
             guard let service = WebMusicDomainParser.serviceName(forURL: url) else { continue }
-            guard let match = WebMusicDomainParser.parseTitle(title, urlString: url, appDisplayName: service) else { continue }
-            musicTabs.append(RawBrowserTab(winID: wid, tabIndex: tIdx, url: url, title: title, service: service, match: match, isActiveTab: isAct))
+            let isDedicated = Self.isDedicatedMusicURL(url)
+            let match = WebMusicDomainParser.parseTitle(title, urlString: url, appDisplayName: service)
+            // Keep dedicated music domains even if tab title hasn't formatted yet (JS MediaSession/DOM provides exact track)
+            if match == nil && !isDedicated { continue }
+            musicTabs.append(RawBrowserTab(
+                winID: wid,
+                tabIndex: tIdx,
+                url: url,
+                title: title,
+                service: service,
+                match: match,
+                isActiveTab: isAct,
+                isDedicatedMusicDomain: isDedicated
+            ))
         }
         guard !musicTabs.isEmpty else { return nil }
 
@@ -693,21 +774,26 @@ private final class OSAScriptExecutor: @unchecked Sendable {
         var probed: [(tab: RawBrowserTab, js: BrowserJSState?)] = []
         let jsBlockedNow = isJSBlockedLocked(for: runningBundleID)
         var observedJSBlocked = jsBlockedNow
+        var probedAny = false
 
+        let stickyMatchesThisBrowser = (stickyTab?.runningBundleID == runningBundleID)
         if !jsBlockedNow {
-            // Prioritize active & sticky tabs (cap at 5 music tabs per poll to stay ultra-fast)
+            // Prioritize sticky tab, dedicated music domains, then active tab (cap at 5 music tabs per poll)
             let ordered = musicTabs.sorted { a, b in
-                let aSticky = (stickyTab?.windowID == a.winID && stickyTab?.tabIndex == a.tabIndex)
-                let bSticky = (stickyTab?.windowID == b.winID && stickyTab?.tabIndex == b.tabIndex)
+                let aSticky = stickyMatchesThisBrowser && (stickyTab?.windowID == a.winID && stickyTab?.tabIndex == a.tabIndex)
+                let bSticky = stickyMatchesThisBrowser && (stickyTab?.windowID == b.winID && stickyTab?.tabIndex == b.tabIndex)
                 if aSticky != bSticky { return aSticky }
+                if a.isDedicatedMusicDomain != b.isDedicatedMusicDomain { return a.isDedicatedMusicDomain }
                 if a.isActiveTab != b.isActiveTab { return a.isActiveTab }
                 return false
             }.prefix(5)
 
             for tab in ordered {
+                probedAny = true
                 let (jsState, blocked) = queryTabJSLocked(
                     runningBundleID: runningBundleID,
                     isSafari: isSafari,
+                    isArc: isArc,
                     windowID: tab.winID,
                     tabIndex: tab.tabIndex
                 )
@@ -715,14 +801,22 @@ private final class OSAScriptExecutor: @unchecked Sendable {
                     observedJSBlocked = true
                     break
                 }
+                // Filter out non-music YouTube categories BEFORE early-break & winner scoring so tab 2 music still wins!
+                if jsState?.nonMusicCategory == true {
+                    continue
+                }
+                // If tab has no title match and JS didn't produce a track title either, skip it
+                if tab.match == nil && (jsState == nil || jsState!.title.isEmpty) {
+                    continue
+                }
                 probed.append((tab, jsState))
-                if let js = jsState, !js.paused && !js.muted && !js.isAd {
+                if let js = jsState, js.hasMediaElement && !js.paused && !js.muted && !js.isAd {
                     break
                 }
             }
         }
 
-        // Rank multi-tab candidates: Playing && !Ad && !Muted > Playing > Sticky > Active Tab
+        // Rank multi-tab candidates: Playing && !Ad && !Muted > Playing > Dedicated Music > Sticky > Active Tab
         let chosen: (tab: RawBrowserTab, js: BrowserJSState?)
         if !probed.isEmpty {
             chosen = probed.max { lhs, rhs in
@@ -733,14 +827,24 @@ private final class OSAScriptExecutor: @unchecked Sendable {
                         else if !js.paused && !js.isAd { s += 500 }
                         else if js.isAd { s += 150 }
                     }
-                    if stickyTab?.windowID == item.tab.winID && stickyTab?.tabIndex == item.tab.tabIndex { s += 80 }
+                    if item.tab.isDedicatedMusicDomain { s += 100 }
+                    if stickyMatchesThisBrowser && stickyTab?.windowID == item.tab.winID && stickyTab?.tabIndex == item.tab.tabIndex { s += 80 }
                     if item.tab.isActiveTab { s += 40 }
                     return s
                 }
                 return score(lhs) < score(rhs)
             }!
+        } else if probedAny && !observedJSBlocked {
+            // Every probed tab was a non-music video or had no active track
+            return nil
         } else {
-            let bestTab = musicTabs.first(where: { $0.isActiveTab }) ?? musicTabs[0]
+            let parsedTabs = musicTabs.filter { $0.match != nil }
+            guard let bestTab = parsedTabs.first(where: { $0.isDedicatedMusicDomain && $0.isActiveTab })
+                ?? parsedTabs.first(where: { $0.isDedicatedMusicDomain })
+                ?? parsedTabs.first(where: { $0.isActiveTab })
+                ?? parsedTabs.first else {
+                return nil
+            }
             chosen = (bestTab, nil)
         }
 
@@ -757,9 +861,9 @@ private final class OSAScriptExecutor: @unchecked Sendable {
             return nil
         }
 
-        var finalTrack = tab.match.trackName
-        var finalArtist = tab.match.artistName
-        var finalAlbum = tab.match.albumName
+        var finalTrack = tab.match?.trackName ?? ""
+        var finalArtist = tab.match?.artistName ?? ""
+        var finalAlbum = tab.match?.albumName ?? ""
         var artworkURL: String?
         var duration: Double = 0
         var position: Double = 0
@@ -769,7 +873,8 @@ private final class OSAScriptExecutor: @unchecked Sendable {
         var caps: PlayerCapabilities = observedJSBlocked ? .approxBrowserNoJS : .approxWindowOnly
 
         let videoID = WebMusicDomainParser.extractYouTubeVideoID(from: tab.url)
-        if let videoID, let oembed = YouTubeOEmbedResolver.shared.resolveSync(videoID: videoID) {
+        let jsAlreadyComplete = (js.map { !$0.title.isEmpty && !$0.artist.isEmpty && !$0.artworkURL.isEmpty } ?? false)
+        if let videoID, !jsAlreadyComplete, let oembed = YouTubeOEmbedResolver.shared.resolveSync(videoID: videoID) {
             if !oembed.title.isEmpty { finalTrack = oembed.title }
             if !oembed.artist.isEmpty { finalArtist = oembed.artist }
             if let art = oembed.artworkURL { artworkURL = art }
@@ -795,6 +900,8 @@ private final class OSAScriptExecutor: @unchecked Sendable {
                 }
             }
         }
+
+        guard !finalTrack.isEmpty else { return nil }
 
         let trackID: String
         if let videoID {
@@ -839,9 +946,20 @@ private final class OSAScriptExecutor: @unchecked Sendable {
         )
     }
 
+    private func isJSBlockedError(num: Int, message: String) -> Bool {
+        if num == -1728 { return false } // errAENoSuchObject (tab/window closed)
+        if num == 12 { return true }
+        let msg = message.lowercased()
+        if msg.contains("apple events") || msg.contains("develop") || msg.contains("turned off") {
+            return true
+        }
+        return msg.contains("javascript") && (msg.contains("allow") || msg.contains("disabled") || msg.contains("enable"))
+    }
+
     private func queryTabJSLocked(
         runningBundleID: String,
         isSafari: Bool,
+        isArc: Bool,
         windowID: Int,
         tabIndex: Int
     ) -> (state: BrowserJSState?, jsBlocked: Bool) {
@@ -857,6 +975,14 @@ private final class OSAScriptExecutor: @unchecked Sendable {
                 return do JavaScript "\(escapedJS)" in tab \(tabIndex) of window id \(windowID)
             end tell
             """
+        } else if isArc {
+            scriptSrc = """
+            tell application id "\(runningBundleID)"
+                tell tab \(tabIndex) of window id \(windowID)
+                    return execute javascript "\(escapedJS)"
+                end tell
+            end tell
+            """
         } else {
             scriptSrc = """
             tell application id "\(runningBundleID)"
@@ -869,10 +995,10 @@ private final class OSAScriptExecutor: @unchecked Sendable {
         var err: NSDictionary?
         let out = script.executeAndReturnError(&err)
         if let err {
-            let msg = (err[NSAppleScript.errorMessage] as? String)?.lowercased() ?? ""
+            let msg = (err[NSAppleScript.errorMessage] as? String) ?? ""
             let num = (err[NSAppleScript.errorNumber] as? NSNumber)?.intValue ?? 0
             // Discriminate "Allow JavaScript from Apple Events" disabled vs transient tab-closed errors
-            if msg.contains("javascript") || msg.contains("apple events") || num == 12 {
+            if isJSBlockedError(num: num, message: msg) {
                 markJSBlockedLocked(for: runningBundleID)
                 return (nil, true)
             }
@@ -913,33 +1039,42 @@ private final class OSAScriptExecutor: @unchecked Sendable {
             .replacingOccurrences(of: "\n", with: " ")
             .replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
+        let isArc = (tab.runningBundleID == "company.thebrowser.Browser")
         let scriptSrc: String
         if tab.isSafari {
             scriptSrc = """
             tell application id "\(tab.runningBundleID)"
-                do JavaScript "\(escapedJS)" in tab \(tab.tabIndex) of window id \(tab.windowID)
+                return do JavaScript "\(escapedJS)" in tab \(tab.tabIndex) of window id \(tab.windowID)
+            end tell
+            """
+        } else if isArc {
+            scriptSrc = """
+            tell application id "\(tab.runningBundleID)"
+                tell tab \(tab.tabIndex) of window id \(tab.windowID)
+                    return execute javascript "\(escapedJS)"
+                end tell
             end tell
             """
         } else {
             scriptSrc = """
             tell application id "\(tab.runningBundleID)"
-                execute tab \(tab.tabIndex) of window id \(tab.windowID) javascript "\(escapedJS)"
+                return execute tab \(tab.tabIndex) of window id \(tab.windowID) javascript "\(escapedJS)"
             end tell
             """
         }
         guard let script = NSAppleScript(source: scriptSrc) else { return false }
         var err: NSDictionary?
-        _ = script.executeAndReturnError(&err)
+        let out = script.executeAndReturnError(&err)
         if let err {
-            let msg = (err[NSAppleScript.errorMessage] as? String)?.lowercased() ?? ""
+            let msg = (err[NSAppleScript.errorMessage] as? String) ?? ""
             let num = (err[NSAppleScript.errorNumber] as? NSNumber)?.intValue ?? 0
-            if msg.contains("javascript") || msg.contains("apple events") || num == 12 {
+            if isJSBlockedError(num: num, message: msg) {
                 markJSBlockedLocked(for: tab.runningBundleID)
             }
             return false
         }
         clearJSBlockedLocked(for: tab.runningBundleID)
-        return true
+        return out.stringValue == "ok"
     }
 }
 
@@ -1037,7 +1172,18 @@ private enum LocalHTTPPlayerClient {
         let album = (info["albumName"] as? String) ?? ""
         let durMs = (info["durationInMillis"] as? NSNumber)?.doubleValue ?? 0
         let pos = (info["currentPlaybackTime"] as? NSNumber)?.doubleValue ?? 0
-        let isPlaying = (info["isPlaying"] as? Bool) ?? false
+        var isPlaying: Bool
+        if let p = info["isPlaying"] as? Bool {
+            isPlaying = p
+        } else if let playingURL = URL(string: "http://127.0.0.1:\(port)/api/v1/playback/is-playing"),
+                  let (pData, pResp) = try? await session.data(from: playingURL),
+                  let pHttp = pResp as? HTTPURLResponse, pHttp.statusCode == 200,
+                  let pJson = try? JSONSerialization.jsonObject(with: pData) as? [String: Any],
+                  let pFlag = pJson["is_playing"] as? Bool {
+            isPlaying = pFlag
+        } else {
+            isPlaying = false
+        }
         var artURL: String?
         if let artDict = info["artwork"] as? [String: Any], var raw = artDict["url"] as? String {
             raw = raw.replacingOccurrences(of: "{w}", with: "600").replacingOccurrences(of: "{h}", with: "600")
@@ -1075,14 +1221,13 @@ private enum LocalHTTPPlayerClient {
 // MARK: - Layer 2: Direct In-Process MediaRemote Adapter (Sanctioned macOS 13–15.3 Native Support)
 
 private final class OnceGate: @unchecked Sendable {
-    private var lock = os_unfair_lock()
-    private var fired = false
+    private let state = OSAllocatedUnfairLock(initialState: false)
     func tryFire() -> Bool {
-        os_unfair_lock_lock(&lock)
-        defer { os_unfair_lock_unlock(&lock) }
-        if fired { return false }
-        fired = true
-        return true
+        state.withLock { fired in
+            if fired { return false }
+            fired = true
+            return true
+        }
     }
 }
 
@@ -1095,6 +1240,11 @@ private final class DirectMediaRemoteAdapter: @unchecked Sendable {
     private typealias ClientBundleIDFn = @convention(c) (AnyObject) -> CFString?
     private typealias SendCommandFn = @convention(c) (UInt32, CFDictionary?) -> Bool
 
+    private struct ProbeState {
+        var consecutiveEmptyCount: Int = 0
+        var lastProbeAttempt: Date = .distantPast
+    }
+
     private let queue = DispatchQueue(label: "com.lyricsmenubar.ipc.mediaremote", qos: .utility)
     private let getInfoFn: GetInfoFn?
     private let getIsPlayingFn: GetIsPlayingFn?
@@ -1102,8 +1252,7 @@ private final class DirectMediaRemoteAdapter: @unchecked Sendable {
     private let clientBundleIDFn: ClientBundleIDFn?
     private let sendCommandFn: SendCommandFn?
 
-    private var consecutiveEmptyCount: Int = 0
-    private var lastProbeAttempt: Date = .distantPast
+    private let probeState = OSAllocatedUnfairLock(initialState: ProbeState())
     private var isAvailable: Bool { getInfoFn != nil }
 
     private struct MRInfoSnapshot: Sendable {
@@ -1122,7 +1271,10 @@ private final class DirectMediaRemoteAdapter: @unchecked Sendable {
             getInfoFn = dlsym(handle, "MRMediaRemoteGetNowPlayingInfo").map { unsafeBitCast($0, to: GetInfoFn.self) }
             getIsPlayingFn = dlsym(handle, "MRMediaRemoteGetNowPlayingApplicationIsPlaying").map { unsafeBitCast($0, to: GetIsPlayingFn.self) }
             getClientFn = dlsym(handle, "MRMediaRemoteGetNowPlayingClient").map { unsafeBitCast($0, to: GetClientFn.self) }
-            clientBundleIDFn = dlsym(handle, "MRMediaRemoteClientGetBundleIdentifier").map { unsafeBitCast($0, to: ClientBundleIDFn.self) }
+            let bidSym = dlsym(handle, "MRNowPlayingClientGetBundleIdentifier")
+                ?? dlsym(handle, "MRNowPlayingClientGetParentAppBundleIdentifier")
+                ?? dlsym(handle, "MRMediaRemoteClientGetBundleIdentifier")
+            clientBundleIDFn = bidSym.map { unsafeBitCast($0, to: ClientBundleIDFn.self) }
             sendCommandFn = dlsym(handle, "MRMediaRemoteSendCommand").map { unsafeBitCast($0, to: SendCommandFn.self) }
         } else {
             getInfoFn = nil
@@ -1135,10 +1287,14 @@ private final class DirectMediaRemoteAdapter: @unchecked Sendable {
 
     func queryNowPlaying() async -> PlayerSnapshot? {
         guard isAvailable, let getInfo = getInfoFn else { return nil }
-        if consecutiveEmptyCount >= 4 && Date().timeIntervalSince(lastProbeAttempt) < 60.0 {
-            return nil
+        let shouldSkip = probeState.withLock { st -> Bool in
+            if st.consecutiveEmptyCount >= 4 && Date().timeIntervalSince(st.lastProbeAttempt) < 60.0 {
+                return true
+            }
+            st.lastProbeAttempt = Date()
+            return false
         }
-        lastProbeAttempt = Date()
+        if shouldSkip { return nil }
 
         let infoSnap: MRInfoSnapshot? = await withCheckedContinuation { continuation in
             let gate = OnceGate()
@@ -1179,10 +1335,10 @@ private final class DirectMediaRemoteAdapter: @unchecked Sendable {
         }
 
         guard let info = infoSnap else {
-            consecutiveEmptyCount = min(10, consecutiveEmptyCount + 1)
+            probeState.withLock { $0.consecutiveEmptyCount = min(10, $0.consecutiveEmptyCount + 1) }
             return nil
         }
-        consecutiveEmptyCount = 0
+        probeState.withLock { $0.consecutiveEmptyCount = 0 }
 
         let isPlayingFlag: Bool
         if info.playbackRate > 0 {
@@ -1254,7 +1410,8 @@ private final class DirectMediaRemoteAdapter: @unchecked Sendable {
 
     @discardableResult
     func sendCommand(_ command: UInt32) -> Bool {
-        guard let fn = sendCommandFn, consecutiveEmptyCount < 4 else { return false }
+        let count = probeState.withLock { $0.consecutiveEmptyCount }
+        guard let fn = sendCommandFn, count < 4 else { return false }
         return fn(command, nil)
     }
 }
@@ -1275,6 +1432,9 @@ private enum WindowTitlePlayerInspector {
             guard let title = win[kCGWindowName as String] as? String, !title.isEmpty else { continue }
             let layer = (win[kCGWindowLayer as String] as? Int) ?? 0
             guard layer == 0 else { continue }
+            if descriptor.category == .browser && !WebMusicDomainParser.hasKnownMusicServiceMarker(title) {
+                continue
+            }
 
             if let match = WebMusicDomainParser.parseTitle(title, appDisplayName: descriptor.displayName) {
                 let track = TrackModel(
@@ -1421,12 +1581,11 @@ public final class MusicIPCBridge: NSObject {
         }
 
         eventSequence &+= 1
-        guard !name.isEmpty else {
-            if stateStr == "stopped" {
-                LyricsCoreEngine.shared.handleStopped(sourceID: "com.spotify.client", threshold: 1, isNotRunning: false)
-            }
+        if stateStr == "stopped" {
+            LyricsCoreEngine.shared.handleStopped(sourceID: "com.spotify.client", threshold: 1, isNotRunning: false)
             return
         }
+        guard !name.isEmpty else { return }
 
         let engine = LyricsCoreEngine.shared
         let existingArtwork = (engine.currentTrack?.name == name && engine.currentTrack?.artist == artist)
@@ -1502,8 +1661,12 @@ public final class MusicIPCBridge: NSObject {
         }
 
         eventSequence &+= 1
+        if stateStr == "stopped" {
+            engine.handleStopped(sourceID: "com.apple.Music", threshold: 1, isNotRunning: false)
+            return
+        }
         guard !name.isEmpty else {
-            if stateStr == "stopped" || stateStr.isEmpty {
+            if stateStr.isEmpty {
                 engine.handleStopped(sourceID: "com.apple.Music", threshold: 1, isNotRunning: false)
             }
             return
@@ -1599,12 +1762,20 @@ public final class MusicIPCBridge: NSObject {
             return false
         }
         let runningBID = app.bundleIdentifier ?? desc.id
+        if runningBID != bundleID {
+            OSAScriptExecutor.shared.clearDenial(for: runningBID)
+        }
+        eventSequence &+= 1
+        let activeAudioBundles = AudioTapBridge.activeOutputAudioBundleIDs()
+        let isAudioActive = !AppCapabilities.supportsAudioTap
+            || activeAudioBundles.contains(desc.id)
+            || activeAudioBundles.contains(runningBID)
         let sticky = self.activeBrowserTab
         let snap = await OSAScriptExecutor.shared.runBlockAsync {
             OSAScriptExecutor.shared.pollBrowserLocked(
                 descriptor: desc,
                 runningBundleID: runningBID,
-                isAudioActive: true,
+                isAudioActive: isAudioActive,
                 stickyTab: sticky
             )
         }
@@ -1700,20 +1871,24 @@ public final class MusicIPCBridge: NSObject {
             }
         }
 
-        if let playingNative = candidates.filter({ $0.isPlaying }).max(by: { $0.priority < $1.priority }) {
+        if let playingNative = candidates.filter({ $0.isPlaying && $0.layerRank == 3 }).max(by: { $0.priority < $1.priority }) {
             return PollOutcome(winner: playingNative, stoppedSourceID: playingNative.track.sourceID, isNotRunning: false)
         }
 
         // Layer 2: Direct In-Process MediaRemote (macOS 13–15.3)
+        // Do NOT short-circuit when MediaRemote belongs to a browser or unknown client so Layer 3 Browser JS can unlock exact Seek + Ad detection!
         if universalEnabled, let mrSnap = await DirectMediaRemoteAdapter.shared.queryNowPlaying() {
             candidates.append(mrSnap)
-            if mrSnap.isPlaying {
+            let mrDesc = registry.canonicalDescriptor(forBundleID: mrSnap.track.sourceID)
+            let isBrowserOrUnknownMR = (mrDesc?.category == .browser) || (mrSnap.track.sourceID == "com.apple.mediaremote")
+            if mrSnap.isPlaying && !isBrowserOrUnknownMR {
                 return PollOutcome(winner: mrSnap, stoppedSourceID: mrSnap.track.sourceID, isNotRunning: false)
             }
         }
 
         // Layer 3: Sanctioned Desktop Window-Title + Multi-Tab Browser Probe
         if universalEnabled {
+            let canDetectAudio = AppCapabilities.supportsAudioTap
             for (desc, app) in runningList {
                 let isAudioActive = activeAudioBundles.contains(desc.id)
                     || (app.bundleIdentifier.map { activeAudioBundles.contains($0) } ?? false)
@@ -1724,9 +1899,9 @@ public final class MusicIPCBridge: NSObject {
                         candidates.append(snap)
                     }
                 case .chromiumBrowser, .safariBrowser:
-                    // Scan running browsers if outputting audio, sticky, or frontmost (catches Safari even when XPC WebKit.GPU audio hides!)
+                    // Scan running browsers if outputting audio, sticky, frontmost, or on macOS 13 (no AudioTap process list)
                     let isFrontmost = app.isActive
-                    if isAudioActive || desc.id == stickySourceID || isFrontmost {
+                    if !canDetectAudio || isAudioActive || desc.id == stickySourceID || isFrontmost {
                         if let snap = await pollSinglePlayer(desc: desc, app: app, isAudioActive: isAudioActive, stickyTab: stickyTab) {
                             candidates.append(snap)
                         }
@@ -1744,8 +1919,12 @@ public final class MusicIPCBridge: NSObject {
         }
 
         // Strict Arbiter: Playing > Sticky Paused > Highest Priority Paused
+        // Prefer Browser JS (exact + canSeek) over MediaRemote when both are layerRank 2
         if let playingBest = candidates.filter({ $0.isPlaying }).max(by: { lhs, rhs in
             if lhs.layerRank != rhs.layerRank { return lhs.layerRank < rhs.layerRank }
+            let lhsHasTab = lhs.browserTab != nil
+            let rhsHasTab = rhs.browserTab != nil
+            if lhsHasTab != rhsHasTab { return !lhsHasTab && rhsHasTab }
             return lhs.priority < rhs.priority
         }) {
             return PollOutcome(winner: playingBest, stoppedSourceID: playingBest.track.sourceID, isNotRunning: false)
@@ -1781,20 +1960,11 @@ public final class MusicIPCBridge: NSObject {
         case .vlc:
             return await OSAScriptExecutor.shared.runBlockAsync { OSAScriptExecutor.shared.pollVLCLocked().snapshot }
         case .pearYTM(let port):
-            if let snap = await LocalHTTPPlayerClient.pollPearYTM(port: port, descriptor: desc, runningBundleID: runningBID) {
-                return snap
-            }
-            return WindowTitlePlayerInspector.inspect(descriptor: desc, app: app, isAudioActive: isAudioActive)
+            return await LocalHTTPPlayerClient.pollPearYTM(port: port, descriptor: desc, runningBundleID: runningBID)
         case .ytmDesktop(let port):
-            if let snap = await LocalHTTPPlayerClient.pollYTMDesktop(port: port, descriptor: desc, runningBundleID: runningBID) {
-                return snap
-            }
-            return WindowTitlePlayerInspector.inspect(descriptor: desc, app: app, isAudioActive: isAudioActive)
+            return await LocalHTTPPlayerClient.pollYTMDesktop(port: port, descriptor: desc, runningBundleID: runningBID)
         case .cider(let port):
-            if let snap = await LocalHTTPPlayerClient.pollCider(port: port, descriptor: desc, runningBundleID: runningBID) {
-                return snap
-            }
-            return WindowTitlePlayerInspector.inspect(descriptor: desc, app: app, isAudioActive: isAudioActive)
+            return await LocalHTTPPlayerClient.pollCider(port: port, descriptor: desc, runningBundleID: runningBID)
         case .chromiumBrowser, .safariBrowser:
             return await OSAScriptExecutor.shared.runBlockAsync {
                 OSAScriptExecutor.shared.pollBrowserLocked(
@@ -2036,11 +2206,13 @@ public final class MusicIPCBridge: NSObject {
                 }
             }
         default:
-            if DirectMediaRemoteAdapter.shared.sendCommand(2) {
-                engine.togglePlayStateLocal()
-            } else if !isAnyNativeMusicAppRunning() {
-                postSystemMediaKey(16)
-                engine.togglePlayStateLocal()
+            if !isAnyNativeMusicAppRunning() {
+                if DirectMediaRemoteAdapter.shared.sendCommand(2) {
+                    engine.togglePlayStateLocal()
+                } else {
+                    postSystemMediaKey(16)
+                    engine.togglePlayStateLocal()
+                }
             }
         }
     }
@@ -2083,7 +2255,7 @@ public final class MusicIPCBridge: NSObject {
                 }
             }
         default:
-            if !DirectMediaRemoteAdapter.shared.sendCommand(4) && !isAnyNativeMusicAppRunning() {
+            if !isAnyNativeMusicAppRunning() && !DirectMediaRemoteAdapter.shared.sendCommand(4) {
                 postSystemMediaKey(17)
             }
         }
@@ -2097,8 +2269,7 @@ public final class MusicIPCBridge: NSObject {
         guard engine.currentTrack != nil else { return }
         let curTime = engine.currentTime()
 
-        if engine.activeCapabilities.contains(.canSeek) && curTime > 3.0 {
-            seek(to: 0)
+        if engine.activeCapabilities.contains(.canSeek) && curTime > 3.0 && seek(to: 0) {
             return
         }
 
@@ -2137,7 +2308,7 @@ public final class MusicIPCBridge: NSObject {
                 }
             }
         default:
-            if !DirectMediaRemoteAdapter.shared.sendCommand(5) && !isAnyNativeMusicAppRunning() {
+            if !isAnyNativeMusicAppRunning() && !DirectMediaRemoteAdapter.shared.sendCommand(5) {
                 postSystemMediaKey(18)
             }
         }
@@ -2152,15 +2323,26 @@ public final class MusicIPCBridge: NSObject {
         let engine = LyricsCoreEngine.shared
         guard engine.activeCapabilities.contains(.canSeek) else { return false }
 
+        let srcID = engine.activeSourceID
+        let desc = MusicSourceRegistry.shared.canonicalDescriptor(forBundleID: srcID)
+        guard let driver = desc?.driver else { return false }
+
+        switch driver {
+        case .safariBrowser, .chromiumBrowser:
+            guard activeBrowserTab != nil else { return false }
+        case .windowAndAudio:
+            return false
+        default:
+            break
+        }
+
         let maxDur = engine.effectiveDuration()
         let target = maxDur > 0 ? min(maxDur, max(0, time)) : max(0, time)
         let formatted = String(format: "%.3f", target)
         eventSequence &+= 1
         engine.seekLocal(to: target)
 
-        let srcID = engine.activeSourceID
-        let desc = MusicSourceRegistry.shared.canonicalDescriptor(forBundleID: srcID)
-        switch desc?.driver {
+        switch driver {
         case .spotify:
             runOSACommand("set player position to \(formatted)", bundleID: "com.spotify.client")
         case .appleMusic:

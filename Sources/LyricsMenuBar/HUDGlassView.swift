@@ -1,11 +1,26 @@
 import AppKit
 import QuartzCore
 
-// MARK: - Glasswork Optical Specular Rim & Inner Bevel (Zero-Shader Lightweight CALayer)
-// Optical constants inspired by kubai087/glasswork (MIT):
-// - Dual-angle catchlight: top-left primary highlight + bottom-right secondary highlight + 0.5pt hairline
-// - Tight 8pt top inner thickness bevel + 6pt bottom depth shade (never washes out center lyrics)
-// - Crisp 0.5pt dark outer edge hairline for legibility over bright white macOS windows
+// MARK: - 9-Slice Continuous Rounded Mask Image for NSVisualEffectView (macOS 13–15)
+// Prevents WindowServer borderless window shadow & backdrop blur square corner bleed.
+
+private func makeRoundedEffectMaskImage(cornerRadius: CGFloat) -> NSImage {
+    let r = max(2.0, cornerRadius)
+    let edge = r * 2.0 + 4.0
+    let img = NSImage(size: NSSize(width: edge, height: edge), flipped: false) { rect in
+        NSColor.black.setFill()
+        let path = NSBezierPath(roundedRect: rect, xRadius: r, yRadius: r)
+        path.fill()
+        return true
+    }
+    img.capInsets = NSEdgeInsets(top: r + 1.0, left: r + 1.0, bottom: r + 1.0, right: r + 1.0)
+    img.resizingMode = .stretch
+    return img
+}
+
+// MARK: - Glasswork Optical Specular Rim & Inner Bevel (macOS 13–15 ONLY)
+// On macOS 26+, NSGlassEffectView renders Apple's native 3D Liquid Glass rim, so this view is detached.
+// On macOS 13–15, it provides Glasswork's lightweight dual-angle catchlight + real-time Dark/Light Mode adaptation.
 
 @MainActor
 final class GlassworkRimOverlayView: NSView {
@@ -14,11 +29,10 @@ final class GlassworkRimOverlayView: NSView {
     private let innerHairlineLayer = CAShapeLayer()
     private let catchlightGradientLayer = CAGradientLayer()
     private let catchlightMaskLayer = CAShapeLayer()
-    private let outerDarkHairlineLayer = CAShapeLayer()
+    private let outerHairlineLayer = CAShapeLayer()
 
     private var cornerRadius: CGFloat
     private var specularEnabled: Bool = true
-    private var isClearPreset: Bool = false
     private var backingScale: CGFloat = 2.0
 
     init(frame: NSRect, cornerRadius: CGFloat) {
@@ -40,43 +54,37 @@ final class GlassworkRimOverlayView: NSView {
         layer?.cornerRadius = cornerRadius
         layer?.cornerCurve = .continuous
 
-        // Top 10pt inner thickness bevel (Glasswork bevel band — stays tight near edge)
         topBevelLayer.startPoint = CGPoint(x: 0.5, y: 1.0)
-        topBevelLayer.endPoint = CGPoint(x: 0.5, y: 0.86)
+        topBevelLayer.endPoint = CGPoint(x: 0.5, y: 0.88)
         layer?.addSublayer(topBevelLayer)
 
-        // Bottom 8pt subtle depth shade
         bottomShadeLayer.startPoint = CGPoint(x: 0.5, y: 0.0)
         bottomShadeLayer.endPoint = CGPoint(x: 0.5, y: 0.10)
         layer?.addSublayer(bottomShadeLayer)
 
-        // Subtle even inner hairline (0.5pt white @ 0.08)
         innerHairlineLayer.fillColor = NSColor.clear.cgColor
         innerHairlineLayer.lineWidth = 0.75
         layer?.addSublayer(innerHairlineLayer)
 
-        // Dual-angle Glasswork catchlight: bright top-left -> subtle middle -> secondary bottom-right
         catchlightMaskLayer.fillColor = NSColor.clear.cgColor
         catchlightMaskLayer.strokeColor = NSColor.white.cgColor
         catchlightMaskLayer.lineWidth = 1.25
-        catchlightGradientLayer.startPoint = CGPoint(x: 0.0, y: 1.0) // Top-left in AppKit layer coords
-        catchlightGradientLayer.endPoint = CGPoint(x: 1.0, y: 0.0)   // Bottom-right
+        catchlightGradientLayer.startPoint = CGPoint(x: 0.0, y: 1.0)
+        catchlightGradientLayer.endPoint = CGPoint(x: 1.0, y: 0.0)
         catchlightGradientLayer.mask = catchlightMaskLayer
         layer?.addSublayer(catchlightGradientLayer)
 
-        // Razor-sharp 0.5pt dark outer hairline (keeps crisp separation over bright Light Mode windows)
-        outerDarkHairlineLayer.fillColor = NSColor.clear.cgColor
-        outerDarkHairlineLayer.lineWidth = 0.75
-        layer?.addSublayer(outerDarkHairlineLayer)
+        outerHairlineLayer.fillColor = NSColor.clear.cgColor
+        outerHairlineLayer.lineWidth = 0.75
+        layer?.addSublayer(outerHairlineLayer)
 
         applyBackingScale()
         applyOptics()
     }
 
-    func configure(cornerRadius: CGFloat, specularEnabled: Bool, isClearPreset: Bool) {
+    func configure(cornerRadius: CGFloat, specularEnabled: Bool) {
         self.cornerRadius = cornerRadius
         self.specularEnabled = specularEnabled
-        self.isClearPreset = isClearPreset
         layer?.cornerRadius = cornerRadius
         applyOptics()
         needsLayout = true
@@ -86,11 +94,17 @@ final class GlassworkRimOverlayView: NSView {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         applyBackingScale()
+        applyOptics()
     }
 
     override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
         applyBackingScale()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyOptics()
     }
 
     private func applyBackingScale() {
@@ -104,11 +118,12 @@ final class GlassworkRimOverlayView: NSView {
         innerHairlineLayer.contentsScale = scale
         catchlightGradientLayer.contentsScale = scale
         catchlightMaskLayer.contentsScale = scale
-        outerDarkHairlineLayer.contentsScale = scale
+        outerHairlineLayer.contentsScale = scale
         CATransaction.commit()
     }
 
     private func applyOptics() {
+        let isDark = isDarkAppearance
         CATransaction.begin()
         CATransaction.setDisableActions(true)
 
@@ -118,29 +133,37 @@ final class GlassworkRimOverlayView: NSView {
         catchlightGradientLayer.isHidden = !showRich
 
         if showRich {
-            let boost: CGFloat = isClearPreset ? 1.22 : 1.0
-            topBevelLayer.colors = [
-                NSColor.white.withAlphaComponent(min(0.32, 0.16 * boost)).cgColor,
-                NSColor.clear.cgColor
-            ]
-            bottomShadeLayer.colors = [
-                NSColor.black.withAlphaComponent(0.10).cgColor,
-                NSColor.clear.cgColor
-            ]
-            innerHairlineLayer.strokeColor = NSColor.white.withAlphaComponent(0.08 * boost).cgColor
-            // Glasswork dark glass catchlight: top-left 0.46, mid dip 0.06, bottom-right 0.22
-            catchlightGradientLayer.colors = [
-                NSColor.white.withAlphaComponent(min(0.68, 0.48 * boost)).cgColor,
-                NSColor.white.withAlphaComponent(0.12 * boost).cgColor,
-                NSColor.white.withAlphaComponent(0.05).cgColor,
-                NSColor.white.withAlphaComponent(min(0.36, 0.22 * boost)).cgColor
-            ]
+            if isDark {
+                topBevelLayer.colors = [NSColor.white.withAlphaComponent(0.14).cgColor, NSColor.clear.cgColor]
+                bottomShadeLayer.colors = [NSColor.black.withAlphaComponent(0.08).cgColor, NSColor.clear.cgColor]
+                innerHairlineLayer.strokeColor = NSColor.white.withAlphaComponent(0.10).cgColor
+                catchlightGradientLayer.colors = [
+                    NSColor.white.withAlphaComponent(0.42).cgColor,
+                    NSColor.white.withAlphaComponent(0.12).cgColor,
+                    NSColor.white.withAlphaComponent(0.05).cgColor,
+                    NSColor.white.withAlphaComponent(0.20).cgColor
+                ]
+                outerHairlineLayer.strokeColor = NSColor.black.withAlphaComponent(0.24).cgColor
+            } else {
+                topBevelLayer.colors = [NSColor.white.withAlphaComponent(0.45).cgColor, NSColor.clear.cgColor]
+                bottomShadeLayer.colors = [NSColor.black.withAlphaComponent(0.04).cgColor, NSColor.clear.cgColor]
+                innerHairlineLayer.strokeColor = NSColor.white.withAlphaComponent(0.55).cgColor
+                catchlightGradientLayer.colors = [
+                    NSColor.white.withAlphaComponent(0.92).cgColor,
+                    NSColor.white.withAlphaComponent(0.35).cgColor,
+                    NSColor.white.withAlphaComponent(0.18).cgColor,
+                    NSColor.white.withAlphaComponent(0.58).cgColor
+                ]
+                outerHairlineLayer.strokeColor = NSColor.black.withAlphaComponent(0.12).cgColor
+            }
             catchlightGradientLayer.locations = [0.0, 0.28, 0.68, 1.0]
-            outerDarkHairlineLayer.strokeColor = NSColor.black.withAlphaComponent(0.28).cgColor
         } else {
-            // Ultra-Light / Control Center crisp hairline (zero extra gradient overdraw)
-            innerHairlineLayer.strokeColor = NSColor.white.withAlphaComponent(0.18).cgColor
-            outerDarkHairlineLayer.strokeColor = NSColor.black.withAlphaComponent(0.24).cgColor
+            innerHairlineLayer.strokeColor = isDark
+                ? NSColor.white.withAlphaComponent(0.16).cgColor
+                : NSColor.white.withAlphaComponent(0.45).cgColor
+            outerHairlineLayer.strokeColor = isDark
+                ? NSColor.black.withAlphaComponent(0.22).cgColor
+                : NSColor.black.withAlphaComponent(0.12).cgColor
         }
 
         CATransaction.commit()
@@ -157,8 +180,8 @@ final class GlassworkRimOverlayView: NSView {
 
         let r = min(cornerRadius, min(bounds.width, bounds.height) * 0.5)
         let outerInset = bounds.insetBy(dx: 0.375, dy: 0.375)
-        outerDarkHairlineLayer.frame = bounds
-        outerDarkHairlineLayer.path = CGPath(
+        outerHairlineLayer.frame = bounds
+        outerHairlineLayer.path = CGPath(
             roundedRect: outerInset,
             cornerWidth: max(0, r - 0.375),
             cornerHeight: max(0, r - 0.375),
@@ -188,8 +211,8 @@ final class GlassworkRimOverlayView: NSView {
 }
 
 // MARK: - Adaptive Native Glass Surface Helper (Buttons, Pills, Modal Cards)
-// Uses NSGlassEffectView on macOS 26+ (batched inside NSGlassEffectContainerView) and
-// single-pass NSVisualEffectView on macOS 13–15 / Ultra-Light Mode.
+// On macOS 26+: untinted native NSGlassEffectView (zero double border, matches System Dark/Light Mode).
+// On macOS 13–15: single-pass NSVisualEffectView with real-time Light/Dark adaptive tint & hairline.
 
 @MainActor
 final class AdaptiveGlassSurfaceView: NSView {
@@ -200,15 +223,15 @@ final class AdaptiveGlassSurfaceView: NSView {
     private let contentHost = NSView()
 
     private var surfaceCornerRadius: CGFloat
-    private var darkTintAlpha: CGFloat
+    private var legacyTintAlpha: CGFloat
     private var usesClearGlass: Bool
     private var borderAccentColor: NSColor?
 
     var containerView: NSView { contentHost }
 
-    init(frame: NSRect, cornerRadius: CGFloat, darkTintAlpha: CGFloat = 0.28, usesClearGlass: Bool = false) {
+    init(frame: NSRect, cornerRadius: CGFloat, darkTintAlpha: CGFloat = 0.24, usesClearGlass: Bool = true) {
         self.surfaceCornerRadius = cornerRadius
-        self.darkTintAlpha = darkTintAlpha
+        self.legacyTintAlpha = darkTintAlpha
         self.usesClearGlass = usesClearGlass
         super.init(frame: frame)
         setup()
@@ -220,14 +243,15 @@ final class AdaptiveGlassSurfaceView: NSView {
 
     private func setup() {
         wantsLayer = true
-        layer?.masksToBounds = true
-        layer?.cornerRadius = surfaceCornerRadius
-        layer?.cornerCurve = .continuous
+        layer?.masksToBounds = false
 
         contentHost.frame = bounds
         contentHost.autoresizingMask = [.width, .height]
         contentHost.wantsLayer = true
         contentHost.layer?.backgroundColor = NSColor.clear.cgColor
+        contentHost.layer?.cornerRadius = surfaceCornerRadius
+        contentHost.layer?.cornerCurve = .continuous
+        contentHost.layer?.masksToBounds = true
 
         tintOverlay.frame = bounds
         tintOverlay.cornerRadius = surfaceCornerRadius
@@ -243,7 +267,7 @@ final class AdaptiveGlassSurfaceView: NSView {
 
     func setCornerRadius(_ radius: CGFloat) {
         self.surfaceCornerRadius = radius
-        layer?.cornerRadius = radius
+        contentHost.layer?.cornerRadius = radius
         tintOverlay.cornerRadius = radius
         if #available(macOS 26.0, *), let gv = liquidGlassView as? NSGlassEffectView {
             gv.cornerRadius = radius
@@ -255,7 +279,7 @@ final class AdaptiveGlassSurfaceView: NSView {
 
     func setAccentBorder(_ color: NSColor?) {
         self.borderAccentColor = color
-        updateBorderVisual()
+        updateAppearanceColors()
     }
 
     func rebuildMaterialSurface() {
@@ -267,19 +291,22 @@ final class AdaptiveGlassSurfaceView: NSView {
 
         let r = surfaceCornerRadius
         if #available(macOS 26.0, *), HUDDesignTokens.isLiquidGlassActive {
+            layer?.masksToBounds = false
             let gv = NSGlassEffectView(frame: bounds)
             gv.autoresizingMask = [.width, .height]
             gv.cornerRadius = r
             gv.style = usesClearGlass ? .clear : .regular
-            gv.tintColor = HUDDesignTokens.smokyGlassTint(alpha: darkTintAlpha)
+            gv.tintColor = nil // Pure crystal-clear native macOS 26 glass matching System Dark/Light Mode
             gv.contentView = contentHost
             addSubview(gv)
             liquidGlassView = gv
-            tintOverlay.backgroundColor = NSColor.clear.cgColor
         } else {
+            layer?.masksToBounds = true
+            layer?.cornerRadius = r
+            layer?.cornerCurve = .continuous
             let ve = NSVisualEffectView(frame: bounds)
             ve.autoresizingMask = [.width, .height]
-            ve.material = .hudWindow
+            ve.material = .popover
             ve.blendingMode = .withinWindow
             ve.state = .active
             ve.wantsLayer = true
@@ -289,34 +316,67 @@ final class AdaptiveGlassSurfaceView: NSView {
             addSubview(ve)
             addSubview(contentHost)
             legacyEffect = ve
-            tintOverlay.backgroundColor = HUDDesignTokens.smokyGlassTint(alpha: min(0.86, darkTintAlpha + 0.14)).cgColor
         }
 
-        updateBorderVisual()
+        updateAppearanceColors()
         needsLayout = true
         layout()
     }
 
-    private func updateBorderVisual() {
+    private func updateAppearanceColors() {
+        let isDark = isDarkAppearance
         let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        let isLiquid = HUDDesignTokens.isLiquidGlassActive
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
         specularRim.contentsScale = scale
-        if let accent = borderAccentColor {
-            specularRim.strokeColor = accent.cgColor
-            specularRim.lineWidth = 1.0
+
+        if isLiquid {
+            // Native NSGlassEffectView renders its own dynamic rim — only show tint for opaque modals/toast
+            if !usesClearGlass && legacyTintAlpha >= 0.45 {
+                let a: CGFloat = isDark ? 0.34 : 0.42
+                tintOverlay.backgroundColor = HUDDesignTokens.adaptiveGlassTint(alpha: a, isDark: isDark).cgColor
+            } else {
+                tintOverlay.backgroundColor = NSColor.clear.cgColor
+            }
+            if let accent = borderAccentColor {
+                specularRim.isHidden = false
+                specularRim.strokeColor = accent.cgColor
+                specularRim.lineWidth = 1.0
+            } else {
+                specularRim.isHidden = true
+            }
         } else {
-            specularRim.strokeColor = NSColor.white.withAlphaComponent(HUDDesignTokens.isLiquidGlassActive ? 0.26 : 0.20).cgColor
-            specularRim.lineWidth = 0.75
+            let a = isDark ? min(0.84, legacyTintAlpha + 0.14) : min(0.78, legacyTintAlpha + 0.16)
+            tintOverlay.backgroundColor = HUDDesignTokens.adaptiveGlassTint(alpha: a, isDark: isDark).cgColor
+            specularRim.isHidden = false
+            if let accent = borderAccentColor {
+                specularRim.strokeColor = accent.cgColor
+                specularRim.lineWidth = 1.0
+            } else {
+                specularRim.strokeColor = isDark
+                    ? NSColor.white.withAlphaComponent(0.20).cgColor
+                    : NSColor.black.withAlphaComponent(0.12).cgColor
+                specularRim.lineWidth = 0.75
+            }
         }
+        CATransaction.commit()
     }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        updateBorderVisual()
+        updateAppearanceColors()
     }
 
     override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
-        updateBorderVisual()
+        updateAppearanceColors()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateAppearanceColors()
     }
 
     override func layout() {
@@ -335,14 +395,14 @@ final class AdaptiveGlassSurfaceView: NSView {
     }
 }
 
-// MARK: - Main HUD Panel Glass Backdrop (macOS 26 Liquid Glass + macOS 13–15 Concentric Control Center)
+// MARK: - Main HUD Panel Glass Backdrop (Crystal-Clear macOS 26 Liquid Glass + Concentric macOS 13–15 Control Center)
 
 @MainActor
 final class HUDGlassView: NSView {
     private var legacyVisualEffect: NSVisualEffectView?
-    private var liquidGlassView: NSView?         // NSGlassEffectView on macOS 26+
+    private var liquidGlassView: NSView? // NSGlassEffectView on macOS 26+
     let innerHostView = NSView()
-    private let smokyTintLayer = CALayer()
+    private let ambientVeilLayer = CALayer()
     private let opticalRimView: GlassworkRimOverlayView
 
     private weak var embeddedContentView: NSView?
@@ -364,19 +424,21 @@ final class HUDGlassView: NSView {
 
     private func setup() {
         wantsLayer = true
-        layer?.masksToBounds = true
-        layer?.cornerRadius = activeCornerRadius
-        layer?.cornerCurve = .continuous
+        layer?.backgroundColor = NSColor.clear.cgColor
+        layer?.masksToBounds = false
 
         innerHostView.frame = bounds
         innerHostView.autoresizingMask = [.width, .height]
         innerHostView.wantsLayer = true
         innerHostView.layer?.backgroundColor = NSColor.clear.cgColor
+        innerHostView.layer?.cornerRadius = activeCornerRadius
+        innerHostView.layer?.cornerCurve = .continuous
+        innerHostView.layer?.masksToBounds = true
 
-        smokyTintLayer.frame = bounds
-        smokyTintLayer.cornerRadius = activeCornerRadius
-        smokyTintLayer.cornerCurve = .continuous
-        innerHostView.layer?.addSublayer(smokyTintLayer)
+        ambientVeilLayer.frame = bounds
+        ambientVeilLayer.cornerRadius = activeCornerRadius
+        ambientVeilLayer.cornerCurve = .continuous
+        innerHostView.layer?.addSublayer(ambientVeilLayer)
 
         opticalRimView.frame = bounds
         opticalRimView.autoresizingMask = [.width, .height]
@@ -393,16 +455,26 @@ final class HUDGlassView: NSView {
         attachEmbeddedContent()
     }
 
-    /// Subtly tints Liquid Glass / dark smoky veil with the album cover accent (computed once per track, 0% ongoing CPU)
+    /// Subtle ambient album hue for macOS 13–15 glass (macOS 26 Liquid Glass stays pure crystal-clear like Control Center)
     public func updateAlbumAccentColor(_ color: NSColor?) {
         self.albumAccentColor = color
         applyTintColors()
     }
 
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        applyTintColors()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyTintColors()
+    }
+
     public func updateForPerformanceMode() {
         let r = activeCornerRadius
-        layer?.cornerRadius = r
-        smokyTintLayer.cornerRadius = r
+        innerHostView.layer?.cornerRadius = r
+        ambientVeilLayer.cornerRadius = r
 
         let isUltraLight = AppPerformance.isUltraLightMode
         let preset = GlassStylePreset.current
@@ -410,7 +482,6 @@ final class HUDGlassView: NSView {
             ? !AppPerformance.defaultUltraLightMode
             : UserDefaults.standard.bool(forKey: AppSettingKey.specularEdgeEnabled)
 
-        // Detach existing backdrop cleanly before switching mode
         embeddedContentView?.removeFromSuperview()
         opticalRimView.removeFromSuperview()
         innerHostView.removeFromSuperview()
@@ -420,32 +491,28 @@ final class HUDGlassView: NSView {
         legacyVisualEffect = nil
 
         if #available(macOS 26.0, *), HUDDesignTokens.isLiquidGlassActive {
-            // Let NSGlassEffectView own its hardware-accelerated Liquid Glass squircle curvature without double-clipping
+            // Pure Crystal-Clear macOS 26 Control Center Liquid Glass (zero fake rim overlay, zero murky tint!)
             layer?.masksToBounds = false
-            innerHostView.layer?.masksToBounds = true
-            innerHostView.layer?.cornerRadius = r
-            innerHostView.layer?.cornerCurve = .continuous
-
             let gv = NSGlassEffectView(frame: bounds)
             gv.autoresizingMask = [.width, .height]
             gv.cornerRadius = r
-            gv.style = (preset == .clear) ? .clear : .regular
+            gv.style = (preset == .regular) ? .regular : .clear
+            gv.tintColor = nil
             gv.contentView = innerHostView
             addSubview(gv)
             liquidGlassView = gv
         } else {
-            // macOS 13–15 Concentric Control Center Glass OR 60 FPS Ultra-Light Mode (single-pass AppKit vibrancy)
+            // macOS 13–15 Concentric Control Center Glass OR 60 FPS Ultra-Light Mode
             layer?.masksToBounds = true
-            innerHostView.layer?.masksToBounds = true
-            innerHostView.layer?.cornerRadius = r
-            innerHostView.layer?.cornerCurve = .continuous
+            layer?.cornerRadius = r
+            layer?.cornerCurve = .continuous
 
             let ve = NSVisualEffectView(frame: bounds)
-            ve.frame = bounds
             ve.autoresizingMask = [.width, .height]
-            ve.material = .hudWindow
+            ve.material = .popover
             ve.blendingMode = .behindWindow
             ve.state = .active
+            ve.maskImage = makeRoundedEffectMaskImage(cornerRadius: r)
             ve.wantsLayer = true
             ve.layer?.masksToBounds = true
             ve.layer?.cornerRadius = r
@@ -456,14 +523,14 @@ final class HUDGlassView: NSView {
         }
 
         attachEmbeddedContent()
-        opticalRimView.configure(
-            cornerRadius: r,
-            specularEnabled: specularOn && !isUltraLight,
-            isClearPreset: preset == .clear
-        )
+        if !HUDDesignTokens.isLiquidGlassActive {
+            opticalRimView.configure(cornerRadius: r, specularEnabled: specularOn && !isUltraLight)
+            innerHostView.addSubview(opticalRimView)
+        }
         applyTintColors()
         needsLayout = true
         layout()
+        window?.invalidateShadow()
     }
 
     private func attachEmbeddedContent() {
@@ -471,30 +538,25 @@ final class HUDGlassView: NSView {
             content.removeFromSuperview()
             innerHostView.addSubview(content)
         }
-        // Keep Glasswork optical specular rim on top of the backdrop (hitTest == nil so it never blocks clicks)
-        opticalRimView.removeFromSuperview()
-        innerHostView.addSubview(opticalRimView)
     }
 
     private func applyTintColors() {
+        let isDark = isDarkAppearance
         let isUltraLight = AppPerformance.isUltraLightMode
-        let preset = GlassStylePreset.current
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
 
         if #available(macOS 26.0, *), let gv = liquidGlassView as? NSGlassEffectView {
-            let tintAlpha: CGFloat = (preset == .clear) ? 0.16 : 0.28
-            gv.tintColor = HUDDesignTokens.smokyGlassTint(alpha: tintAlpha, albumAccent: albumAccentColor)
-            // Subtle contrast floor scrim in Clear mode so white lyrics stay ≥ 4.5:1 legible over white web pages
-            smokyTintLayer.backgroundColor = (preset == .clear)
-                ? HUDDesignTokens.smokyGlassTint(alpha: 0.14, albumAccent: albumAccentColor).cgColor
-                : NSColor.clear.cgColor
+            // Crystal-clear Control Center Liquid Glass: NO dark charcoal dye, automatically follows System Dark/Light Mode!
+            gv.tintColor = nil
+            ambientVeilLayer.backgroundColor = NSColor.clear.cgColor
         } else {
-            // macOS 13–15 Control Center dark glass + Glasswork smoky wash
-            let veilAlpha: CGFloat = isUltraLight ? 0.22 : 0.26
-            smokyTintLayer.backgroundColor = HUDDesignTokens.smokyGlassTint(
+            // macOS 13–15 Control Center adaptive light/dark glass veil
+            let veilAlpha: CGFloat = isUltraLight ? (isDark ? 0.16 : 0.18) : (isDark ? 0.22 : 0.24)
+            ambientVeilLayer.backgroundColor = HUDDesignTokens.adaptiveGlassTint(
                 alpha: veilAlpha,
+                isDark: isDark,
                 albumAccent: isUltraLight ? nil : albumAccentColor
             ).cgColor
         }
@@ -510,7 +572,7 @@ final class HUDGlassView: NSView {
         legacyVisualEffect?.frame = bounds
         innerHostView.frame = bounds
         embeddedContentView?.frame = bounds
-        smokyTintLayer.frame = bounds
+        ambientVeilLayer.frame = bounds
         opticalRimView.frame = bounds
         CATransaction.commit()
     }

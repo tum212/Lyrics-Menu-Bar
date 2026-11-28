@@ -45,21 +45,18 @@ func logDebug(_ msg: String) {
 }
 
 final class AtomicBool: @unchecked Sendable {
-    private var lock = os_unfair_lock()
-    private var value: Bool = false
+    private let state = OSAllocatedUnfairLock(initialState: false)
 
     func testAndSet() -> Bool {
-        os_unfair_lock_lock(&lock)
-        defer { os_unfair_lock_unlock(&lock) }
-        if value { return false }
-        value = true
-        return true
+        state.withLock { val in
+            if val { return false }
+            val = true
+            return true
+        }
     }
 
     func reset() {
-        os_unfair_lock_lock(&lock)
-        value = false
-        os_unfair_lock_unlock(&lock)
+        state.withLock { $0 = false }
     }
 }
 
@@ -69,9 +66,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var glassView: HUDGlassView!
     var hudContentView: HUDContentView!
     var isGenieAnimating: Bool = false
+    private var genieGeneration: UInt64 = 0
+    private var isProgrammaticFrameChange: Bool = false
     var isHUDPinned: Bool = false
     private var tempPinnedUntil: CFTimeInterval = 0
     private var hasCustomPinnedPosition: Bool = false
+    private var appearanceObservation: NSKeyValueObservation?
+    private var isScreenLocked: Bool = false
+    private var isScreensAsleep: Bool = false
+    private var isDisplayPaused: Bool { isSystemAsleep || isScreenLocked || isScreensAsleep }
 
     // Rust Core + Thin Bridges
     let coreEngine = LyricsCoreEngine.shared
@@ -126,8 +129,25 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var cachedWaveformTheme: WaveformThemeModel = .fallback
     private var observers: [NSObjectProtocol] = []
 
+    private func installEditMenuForAlertInputs() {
+        let mainMenu = NSMenu()
+        let editMenuItem = NSMenuItem()
+        let editMenu = NSMenu(title: "Edit")
+        editMenu.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+        editMenu.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "Z")
+        editMenu.addItem(.separator())
+        editMenu.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenuItem.submenu = editMenu
+        mainMenu.addItem(editMenuItem)
+        NSApp.mainMenu = mainMenu
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
+        installEditMenuForAlertInputs()
 
         AppDefaults.register()
         refreshCachedPrefs()
@@ -148,24 +168,37 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let wnc = NSWorkspace.shared.notificationCenter
         wnc.addObserver(self, selector: #selector(handleSystemWillSleep), name: NSWorkspace.willSleepNotification, object: nil)
         wnc.addObserver(self, selector: #selector(handleSystemDidWake), name: NSWorkspace.didWakeNotification, object: nil)
+        wnc.addObserver(self, selector: #selector(handleScreensDidSleep), name: NSWorkspace.screensDidSleepNotification, object: nil)
+        wnc.addObserver(self, selector: #selector(handleScreensDidWake), name: NSWorkspace.screensDidWakeNotification, object: nil)
 
-        DistributedNotificationCenter.default().addObserver(self, selector: #selector(handleDistributedTogglePopover), name: NSNotification.Name("com.spoticat.TogglePopover"), object: nil)
+        let dnc = DistributedNotificationCenter.default()
+        dnc.addObserver(self, selector: #selector(handleDistributedTogglePopover), name: NSNotification.Name("com.spoticat.TogglePopover"), object: nil)
+        dnc.addObserver(self, selector: #selector(handleSystemAppearanceChanged), name: NSNotification.Name("AppleInterfaceThemeChangedNotification"), object: nil)
+        dnc.addObserver(self, selector: #selector(handleScreenLocked), name: NSNotification.Name("com.apple.screenIsLocked"), object: nil)
+        dnc.addObserver(self, selector: #selector(handleScreenUnlocked), name: NSNotification.Name("com.apple.screenIsUnlocked"), object: nil)
+
+        // Real-time System Dark/Light appearance KVO (matches macOS Control Center immediately)
+        appearanceObservation = NSApp.observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
+            Task { @MainActor [weak self] in
+                self?.refreshForLiveAppearanceChange()
+            }
+        }
 
         // Setup KeyablePanel + HUDGlassView + Pure AppKit HUDContentView (ZERO SwiftUI)
+        // Borderless panel with NO forced darkAqua lock -> follows macOS Dark/Light Mode live!
+        // On macOS 26+ Liquid Glass, NSGlassEffectView renders its own native Tahoe rim/shadow;
+        // disabling NSPanel.hasShadow eliminates the 90° rectangular black border/shadow artifact!
         let panel = KeyablePanel(
             contentRect: NSRect(x: 0, y: 0, width: 480, height: 240),
-            styleMask: [.borderless, .nonactivatingPanel, .fullSizeContentView],
+            styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
-        // Always enforce dark glass appearance so white HUD typography & icons remain crisp in macOS Light Mode
-        panel.appearance = NSAppearance(named: .darkAqua)
+        panel.appearance = nil
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
         panel.isOpaque = false
         panel.backgroundColor = .clear
-        panel.hasShadow = true
-        panel.titlebarAppearsTransparent = true
-        panel.titleVisibility = .hidden
+        panel.hasShadow = !HUDDesignTokens.isLiquidGlassActive
         panel.level = .floating
         panel.acceptsMouseMovedEvents = true
         panel.onKeyCommand = { [weak self] event in
@@ -186,6 +219,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
         hudContent.onBrowserSyncModalVisibilityChanged = { [weak self] showing in
             guard let self else { return }
+            if !showing {
+                self.tempPinnedUntil = 0
+            }
             self.panel?.isMovableByWindowBackground = self.isHUDPinned || showing
         }
         self.hudContentView = hudContent
@@ -284,6 +320,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        appearanceObservation?.invalidate()
+        appearanceObservation = nil
         stopMenuBarUpdater()
         audioTap.stop()
         musicIPC.cleanup()
@@ -294,10 +332,25 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         NSWorkspace.shared.notificationCenter.removeObserver(self)
     }
 
-    // MARK: - System Sleep / Wake / Screen Hot-Plug Resilience
+    // MARK: - Live System Dark/Light Appearance Sync
+
+    @objc private func handleSystemAppearanceChanged() {
+        refreshForLiveAppearanceChange()
+    }
+
+    private func refreshForLiveAppearanceChange() {
+        glassView?.updateForPerformanceMode()
+        hudContentView?.refreshGlassAppearance()
+        panel?.hasShadow = !HUDDesignTokens.isLiquidGlassActive
+        panel?.invalidateShadow()
+        updateMenuBar()
+    }
+
+    // MARK: - System Sleep / Wake / Screen Lock / Screen Hot-Plug Resilience
 
     @objc private func handleSystemWillSleep() {
         isSystemAsleep = true
+        _ = hudContentView?.dismissActiveModalIfAny()
         stopMenuBarUpdater()
         audioTap.stop()
     }
@@ -310,7 +363,51 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         updateMenuBar()
     }
 
+    @objc private func handleScreensDidSleep() {
+        isScreensAsleep = true
+        stopMenuBarUpdater()
+        audioTap.stop()
+    }
+
+    @objc private func handleScreensDidWake() {
+        isScreensAsleep = false
+        syncAudioTapState()
+        syncMenuBarTimerState()
+        updateMenuBar()
+    }
+
+    @objc private func handleScreenLocked() {
+        isScreenLocked = true
+        stopMenuBarUpdater()
+        audioTap.stop()
+    }
+
+    @objc private func handleScreenUnlocked() {
+        isScreenLocked = false
+        syncAudioTapState()
+        syncMenuBarTimerState()
+        updateMenuBar()
+    }
+
+    private func ensurePanelOnScreen() {
+        guard let panel = self.panel else { return }
+        let frame = panel.frame
+        let isVisibleOnAnyScreen = NSScreen.screens.contains { screen in
+            let inter = screen.visibleFrame.intersection(frame)
+            return !inter.isNull && inter.width >= 120 && inter.height >= 80
+        }
+        if !isVisibleOnAnyScreen {
+            let geom = computeButtonGeometry()
+            isProgrammaticFrameChange = true
+            panel.setFrame(NSRect(x: geom.xPos, y: geom.yPos, width: 480, height: 240), display: true)
+            isProgrammaticFrameChange = false
+        }
+    }
+
     @objc private func handleScreenParametersChanged() {
+        if panel?.isVisible == true {
+            ensurePanelOnScreen()
+        }
         if isActiveUpdating {
             // Recreate CVDisplayLink so it binds to updated displays
             stopMenuBarUpdater()
@@ -319,8 +416,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         updateMenuBar()
     }
 
-    @objc private func handleLowPowerModeChanged() {
-        DispatchQueue.main.async { [weak self] in
+    @objc nonisolated private func handleLowPowerModeChanged() {
+        Task { @MainActor [weak self] in
             self?.handleUltraLightModeChanged()
         }
     }
@@ -330,14 +427,17 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc private func handleModalPresentationEnded() {
-        guard let panel = self.panel, panel.isVisible, !isGenieAnimating else { return }
-        if !NSApp.isActive {
-            // User clicked outside to dismiss the menu — close HUD cleanly unless pinned/updating
-            if !isDismissGuarded {
-                animateGenieClose()
+        // Defer one runloop turn so clicking outside to dismiss an NSMenu settles NSApp.isActive cleanly
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let panel = self.panel, panel.isVisible, !self.isGenieAnimating else { return }
+            guard !SettingsMenuController.isPresentingModal else { return }
+            if !NSApp.isActive {
+                if !self.isDismissGuarded {
+                    self.animateGenieClose()
+                }
+            } else {
+                panel.makeKeyAndOrderFront(nil)
             }
-        } else {
-            panel.makeKeyAndOrderFront(nil)
         }
     }
 
@@ -346,7 +446,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc private func handleOpenBrowserSyncNotification() {
-        if panel?.isVisible != true {
+        if panel?.isVisible != true && !isGenieAnimating {
             animateGenieOpen()
         }
         hudContentView?.showBrowserSyncSetup()
@@ -355,7 +455,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     func togglePinHUD() {
         isHUDPinned.toggle()
         SettingsMenuController.shared.isHUDPinned = isHUDPinned
-        panel?.isMovableByWindowBackground = isHUDPinned
+        panel?.isMovableByWindowBackground = isHUDPinned || (hudContentView?.isShowingBrowserSyncModal == true)
         if !isHUDPinned {
             hasCustomPinnedPosition = false
         }
@@ -367,34 +467,42 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func handlePanelKeyCommand(_ event: NSEvent) -> Bool {
-        let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        // Mask out Caps Lock / Numeric Pad / Function flags so shortcuts always work cleanly
+        let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
         let keyCode = event.keyCode
         let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
 
         // Esc: close active overlay first, otherwise dismiss HUD
         if keyCode == 53 {
             if hudContentView?.dismissActiveModalIfAny() != true {
-                animateGenieClose()
+                if !isGenieAnimating {
+                    animateGenieClose()
+                }
             }
             return true
         }
 
-        // ⌘C: copy hovered or active lyric line
-        if mods.contains(.command) && chars == "c" {
+        // Do not fire playback/scroll shortcuts while an in-HUD modal overlay is active
+        if hudContentView?.hasActiveModal == true {
+            return false
+        }
+
+        // ⌘C: copy hovered or active lyric line (physical keyCode 8 supports Thai/non-Latin keyboard layouts)
+        if mods == .command && (chars == "c" || keyCode == 8) {
             if hudContentView?.lyricsView.copyHoveredOrActiveLine() != nil {
                 hudContentView?.showToast("✓ Copied lyric")
             }
             return true
         }
 
-        // ⌘, : open Settings menu
-        if mods.contains(.command) && chars == "," {
+        // ⌘, : open Settings menu (physical keyCode 43)
+        if mods == .command && (chars == "," || keyCode == 43) {
             hudContentView?.openSettingsMenu()
             return true
         }
 
-        // P or ⌘P: toggle Pin HUD
-        if (mods.isEmpty || mods == .command) && chars == "p" {
+        // P or ⌘P: toggle Pin HUD (physical keyCode 35)
+        if (mods.isEmpty || mods == .command) && (chars == "p" || keyCode == 35) {
             togglePinHUD()
             return true
         }
@@ -407,7 +515,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
 
         // ← / → : Seek ±5s (Shift: ±15s)
-        if keyCode == 123 || keyCode == 124 {
+        if (keyCode == 123 || keyCode == 124) && (mods.isEmpty || mods == .shift) {
             let step: Double = mods.contains(.shift) ? 15.0 : 5.0
             let delta = keyCode == 124 ? step : -step
             if coreEngine.activeCapabilities.contains(.canSeek) {
@@ -421,13 +529,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return true
         }
 
-        // [ / ] / \ : Lyrics Sync Offset −0.5s / +0.5s / Reset
-        if mods.isEmpty && (chars == "[" || chars == "]" || chars == "\\") {
-            if chars == "\\" {
+        // [ / ] / \ : Lyrics Sync Offset −0.5s / +0.5s / Reset (physical keyCodes 33 / 30 / 42 for Thai layouts)
+        if mods.isEmpty && (chars == "[" || chars == "]" || chars == "\\" || keyCode == 33 || keyCode == 30 || keyCode == 42) {
+            if chars == "\\" || keyCode == 42 {
                 coreEngine.setLyricsOffset(0.0)
                 hudContentView?.showToast("Lyrics Offset Reset (0.0s)")
             } else {
-                let d: Double = chars == "]" ? 0.5 : -0.5
+                let d: Double = (chars == "]" || keyCode == 30) ? 0.5 : -0.5
                 coreEngine.adjustLyricsOffset(by: d)
                 let v = coreEngine.lyricsOffset
                 hudContentView?.showToast(String(format: "Lyrics Offset %@%.1fs", v >= 0 ? "+" : "", v))
@@ -436,7 +544,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
 
         // ↑ / ↓ : Scroll lyrics stream manually
-        if keyCode == 126 || keyCode == 125 {
+        if (keyCode == 126 || keyCode == 125) && mods.isEmpty {
             hudContentView?.lyricsView.scrollByStep(keyCode == 125 ? 44.0 : -44.0)
             return true
         }
@@ -455,6 +563,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func windowDidMove(_ notification: Notification) {
+        guard !isProgrammaticFrameChange else { return }
         if isHUDPinned {
             hasCustomPinnedPosition = true
         }
@@ -507,26 +616,38 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func animateGenieOpen() {
         guard let panel = self.panel, let glassView = self.glassView, let layer = glassView.layer else { return }
+        genieGeneration &+= 1
+        let gen = genieGeneration
         isGenieAnimating = true
 
         let geom = computeButtonGeometry()
         if !(isHUDPinned && hasCustomPinnedPosition) {
+            isProgrammaticFrameChange = true
             panel.setFrame(NSRect(x: geom.xPos, y: geom.yPos, width: 480, height: 240), display: true)
+            isProgrammaticFrameChange = false
+        } else {
+            ensurePanelOnScreen()
         }
+        panel.hasShadow = !HUDDesignTokens.isLiquidGlassActive
         panel.invalidateShadow()
 
         coreEngine.isPanelVisible = true
+        hudContentView?.refreshGlassAppearance()
         hudContentView?.tickScrubberNow()
         hudContentView?.lyricsView.snapScrollToActive()
         hudContentView?.lyricsView.renderNow(force: true)
         syncMenuBarTimerState()
 
         if AppPerformance.isUltraLightMode {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.removeAllAnimations()
             layer.anchorPoint = CGPoint(x: geom.anchorX, y: 1.0)
             layer.position = CGPoint(x: 480 * geom.anchorX, y: 240 * 1.0)
             let startTransform = CATransform3DMakeScale(0.94, 0.94, 1.0)
             layer.transform = startTransform
             layer.opacity = 0.0
+            CATransaction.commit()
 
             panel.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
@@ -547,9 +668,16 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
             CATransaction.begin()
             CATransaction.setCompletionBlock { [weak self] in
-                guard let self else { return }
+                guard let self, self.genieGeneration == gen else { return }
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
                 layer.transform = CATransform3DIdentity
+                layer.anchorPoint = .zero
+                layer.position = .zero
                 layer.opacity = 1.0
+                CATransaction.commit()
+                panel.hasShadow = !HUDDesignTokens.isLiquidGlassActive
+                panel.invalidateShadow()
                 self.isGenieAnimating = false
                 if !panel.isKeyWindow && !SettingsMenuController.isPresentingModal && !self.isDismissGuarded {
                     self.animateGenieClose()
@@ -564,17 +692,20 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
 
         let anchor = CGPoint(x: geom.anchorX, y: 1.0)
-        layer.anchorPoint = anchor
-        layer.position = CGPoint(x: 480 * geom.anchorX, y: 240 * 1.0)
-
         var collapsed = CATransform3DIdentity
         collapsed.m34 = -1.0 / 600.0
         collapsed = CATransform3DTranslate(collapsed, 0, 15, 0)
         collapsed = CATransform3DScale(collapsed, 0.05, 0.02, 1.0)
         collapsed = CATransform3DRotate(collapsed, CGFloat(12.0 * .pi / 180.0), 1, 0, 0)
 
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.removeAllAnimations()
+        layer.anchorPoint = anchor
+        layer.position = CGPoint(x: 480 * geom.anchorX, y: 240 * 1.0)
         layer.transform = collapsed
         layer.opacity = 0.0
+        CATransaction.commit()
 
         panel.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
@@ -595,9 +726,16 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         CATransaction.begin()
         CATransaction.setCompletionBlock { [weak self] in
-            guard let self else { return }
+            guard let self, self.genieGeneration == gen else { return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
             layer.transform = CATransform3DIdentity
+            layer.anchorPoint = .zero
+            layer.position = .zero
             layer.opacity = 1.0
+            CATransaction.commit()
+            panel.hasShadow = !HUDDesignTokens.isLiquidGlassActive
+            panel.invalidateShadow()
             self.isGenieAnimating = false
             if !panel.isKeyWindow && !SettingsMenuController.isPresentingModal && !self.isDismissGuarded {
                 self.animateGenieClose()
@@ -610,11 +748,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         CATransaction.commit()
     }
 
-    private func finishPanelCloseCleanup(panel: NSPanel, layer: CALayer) {
+    private func finishPanelCloseCleanup(panel: NSPanel, layer: CALayer, expectedGen: UInt64) {
+        guard genieGeneration == expectedGen else { return }
         coreEngine.isPanelVisible = false
+        _ = hudContentView?.dismissActiveModalIfAny()
         panel.orderOut(nil)
         CATransaction.begin()
         CATransaction.setDisableActions(true)
+        layer.removeAllAnimations()
         layer.transform = CATransform3DIdentity
         layer.anchorPoint = .zero
         layer.position = .zero
@@ -629,9 +770,20 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     private func animateGenieClose() {
         guard let panel = self.panel, let glassView = self.glassView, let layer = glassView.layer else { return }
+        genieGeneration &+= 1
+        let gen = genieGeneration
         isGenieAnimating = true
+        panel.hasShadow = false
 
         if AppPerformance.isUltraLightMode {
+            let geom = computeButtonGeometry()
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer.removeAllAnimations()
+            layer.anchorPoint = CGPoint(x: geom.anchorX, y: 1.0)
+            layer.position = CGPoint(x: 480 * geom.anchorX, y: 240 * 1.0)
+            CATransaction.commit()
+
             let endTransform = CATransform3DMakeScale(0.95, 0.95, 1.0)
             let scaleAnim = CABasicAnimation(keyPath: "transform")
             scaleAnim.fromValue = NSValue(caTransform3D: CATransform3DIdentity)
@@ -647,7 +799,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
             CATransaction.begin()
             CATransaction.setCompletionBlock { [weak self] in
-                self?.finishPanelCloseCleanup(panel: panel, layer: layer)
+                self?.finishPanelCloseCleanup(panel: panel, layer: layer, expectedGen: gen)
             }
             layer.add(scaleAnim, forKey: "liteCloseScale")
             layer.add(fadeAnim, forKey: "liteCloseOpacity")
@@ -658,8 +810,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
 
         let geom = computeButtonGeometry()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        layer.removeAllAnimations()
         layer.anchorPoint = CGPoint(x: geom.anchorX, y: 1.0)
         layer.position = CGPoint(x: 480 * geom.anchorX, y: 240 * 1.0)
+        CATransaction.commit()
 
         var collapsed = CATransform3DIdentity
         collapsed.m34 = -1.0 / 600.0
@@ -681,7 +837,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         CATransaction.begin()
         CATransaction.setCompletionBlock { [weak self] in
-            self?.finishPanelCloseCleanup(panel: panel, layer: layer)
+            self?.finishPanelCloseCleanup(panel: panel, layer: layer, expectedGen: gen)
         }
         layer.add(transformAnim, forKey: "genieCloseTransform")
         layer.add(fadeAnim, forKey: "genieCloseOpacity")
@@ -729,7 +885,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func syncAudioTapState() {
-        guard AppCapabilities.supportsAudioTap, !isSystemAsleep else { return }
+        guard AppCapabilities.supportsAudioTap, !isDisplayPaused else { return }
         let featuresEnabled = UserDefaults.standard.bool(forKey: AppSettingKey.audioFeaturesEnabled)
         let hapticIntensity = UserDefaults.standard.integer(forKey: AppSettingKey.hapticIntensity)
         let needsTap = coreEngine.currentTrack != nil
@@ -764,7 +920,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    @objc private func handleUserDefaultsChanged() {
+    @objc nonisolated private func handleUserDefaultsChanged() {
+        Task { @MainActor [weak self] in
+            self?.applyUserDefaultsChanged()
+        }
+    }
+
+    private func applyUserDefaultsChanged() {
         let prevBars = cachedWaveformBars
         refreshCachedPrefs()
         if prevBars == 0 && cachedWaveformBars > 0, let img = coreEngine.artworkImage {
@@ -779,6 +941,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         refreshCachedPrefs()
         glassView?.updateForPerformanceMode()
         hudContentView?.refreshGlassAppearance()
+        panel?.hasShadow = !HUDDesignTokens.isLiquidGlassActive
+        panel?.invalidateShadow()
         syncAudioTapState()
         syncMenuBarTimerState()
         updateMenuBar()
@@ -790,14 +954,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     func syncMenuBarTimerState() {
-        if isSystemAsleep {
+        if isDisplayPaused {
             stopMenuBarUpdater()
             return
         }
         let hasTrack = coreEngine.currentTrack != nil
         let isPlaying = coreEngine.isPlaying
+        let hasVisibleMenuBarContent = (cachedShowLyrics && cachedLyricsMaxWidth > 2) || cachedShowAlbumArt || (cachedWaveformBars > 0 && isPlaying)
         let hudVisibleAndPlaying = hasTrack && (panel?.isVisible == true) && isPlaying
-        let needsActive = (hasTrack && (isPlaying || needsActiveFramesFromRust || isPopAnimationActive())) || hudVisibleAndPlaying
+        let needsActive = (hasTrack && hasVisibleMenuBarContent && (isPlaying || needsActiveFramesFromRust || isPopAnimationActive())) || hudVisibleAndPlaying
 
         if !needsActive {
             if isActiveUpdating {
@@ -842,6 +1007,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func displayLinkTick() {
+        guard isActiveUpdating, !isDisplayPaused else { return }
         let now = CACurrentMediaTime()
         // Slightly under 16.6ms (1/68s = 14.7ms) prevents 60Hz jitter from skipping every other vsync to 30 FPS
         if now - lastDisplayLinkTick < (1.0 / 68.0) { return }

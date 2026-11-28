@@ -11,14 +11,14 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 APP_TITLE="Lyrics Menu Bar"
 PLIST_SRC="Sources/LyricsMenuBar/Info.plist"
-DMG_NAME="LyricsMenuBar-2.2.0.dmg"
+DMG_NAME="LyricsMenuBar-3.0.0.dmg"
 VOLUME_NAME="Lyrics Menu Bar"
 MIN_OS="13.0"
 DMG_STAGING="$SCRIPT_DIR/.dmg_staging_Universal"
 
 echo ""
 echo "╔═══════════════════════════════════════════════════════════╗"
-echo "║  Building ${APP_TITLE} v2.2.0 Rust+AppKit (macOS ${MIN_OS}+) ║"
+echo "║  Building ${APP_TITLE} v3.0.0 Rust+AppKit (macOS ${MIN_OS}+) ║"
 echo "╚═══════════════════════════════════════════════════════════╝"
 
 # ----- 0. BUILD RUST CORE ENGINE (arm64 + x86_64 -> universal) -------
@@ -58,6 +58,7 @@ echo "   Build complete ✓"
 
 # ----- 2. ASSEMBLE APP BUNDLE -----------------------------------------
 echo "=== Packaging ${APP_TITLE}.app ==="
+rm -rf "$SCRIPT_DIR/${APP_TITLE}.app"
 mkdir -p "$SCRIPT_DIR/${APP_TITLE}.app/Contents/MacOS"
 mkdir -p "$SCRIPT_DIR/${APP_TITLE}.app/Contents/Resources"
 cp "$BINARY_PATH" "$SCRIPT_DIR/${APP_TITLE}.app/Contents/MacOS/LyricsMenuBar"
@@ -66,8 +67,9 @@ cp "$PLIST_SRC" "$SCRIPT_DIR/${APP_TITLE}.app/Contents/Info.plist"
 
 # ----- 3. CODE SIGNING ------------------------------------------------
 echo "=== Signing app bundle ==="
-codesign --force --deep --sign - --entitlements "$SCRIPT_DIR/LyricsMenuBar.entitlements" "$SCRIPT_DIR/${APP_TITLE}.app" 2>/dev/null || true
-echo "   Signing complete ✓"
+codesign --force --deep --sign - --entitlements "$SCRIPT_DIR/LyricsMenuBar.entitlements" "$SCRIPT_DIR/${APP_TITLE}.app"
+codesign --verify --deep --strict "$SCRIPT_DIR/${APP_TITLE}.app"
+echo "   Signing & strict verification complete ✓"
 
 # ----- 4. CREATE STAGING DIRECTORY -----------------------------------------------
 echo "=== Creating DMG staging area ==="
@@ -106,12 +108,18 @@ hdiutil create \
 
 MOUNT_POINT=$(hdiutil attach -readwrite -noverify -noautoopen "$TEMP_DMG" | \
               grep "/Volumes/" | sed -E 's/.*(\/Volumes\/.*)/\1/')
-echo "   Mounted at: $MOUNT_POINT"
+MOUNT_DISK_NAME="$(basename "$MOUNT_POINT")"
+echo "   Mounted at: $MOUNT_POINT (disk: $MOUNT_DISK_NAME)"
 sleep 2
+
+HAS_BG_SCRIPT=""
+if [ -f "$SCRIPT_DIR/dmg_background.png" ]; then
+    HAS_BG_SCRIPT='set background picture of theViewOptions to file ".background:background.png"'
+fi
 
 osascript <<APPLESCRIPT
 tell application "Finder"
-    tell disk "$VOLUME_NAME"
+    tell disk "$MOUNT_DISK_NAME"
         open
         set current view of container window to icon view
         set toolbar visible of container window to false
@@ -120,7 +128,7 @@ tell application "Finder"
         set theViewOptions to the icon view options of container window
         set arrangement of theViewOptions to not arranged
         set icon size of theViewOptions to 100
-        set background picture of theViewOptions to file ".background:background.png"
+        $HAS_BG_SCRIPT
         set position of item "${APP_TITLE}.app" of container window to {170, 200}
         set position of item "Applications" of container window to {490, 200}
         update without registering applications

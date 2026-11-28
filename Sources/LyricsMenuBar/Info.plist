@@ -13,13 +13,17 @@
 	<key>CFBundleDisplayName</key>
 	<string>Lyrics Menu Bar</string>
 	<key>CFBundleVersion</key>
-	<string>63</string>
+	<string>70</string>
 	<key>CFBundleShortVersionString</key>
-	<string>2.2.0</string>
+	<string>3.0.0</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleIconFile</key>
 	<string>AppIcon</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSSupportsAutomaticGraphicsSwitching</key>
+	<true/>
 	<key>NSAudioCaptureUsageDescription</key>
 	<string>Lyrics Menu Bar requires audio access to visualize live sound as a waveform</string>
 	<key>NSAppleEventsUsageDescription</key>

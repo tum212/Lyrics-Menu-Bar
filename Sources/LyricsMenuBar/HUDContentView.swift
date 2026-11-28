@@ -109,6 +109,7 @@ private final class TactileCircleButton: NSView {
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         updateSymbol(symbolName)
+        updateAppearance()
     }
 
     override func viewDidChangeBackingProperties() {
@@ -116,11 +117,18 @@ private final class TactileCircleButton: NSView {
         updateSymbol(symbolName)
     }
 
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateSymbol(symbolName)
+        updateAppearance()
+    }
+
     func updateSymbol(_ name: String) {
         self.symbolName = name
         let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
         let sz = NSSize(width: iconSize + 6, height: iconSize + 6)
-        iconLayer.contents = rasterizeRetinaSymbol(name, pointSize: iconSize, weight: .semibold, color: .white, canvasSize: sz, scale: scale)
+        let color = HUDDesignTokens.primaryInk(isDark: isDarkAppearance, alpha: 1.0)
+        iconLayer.contents = rasterizeRetinaSymbol(name, pointSize: iconSize, weight: .semibold, color: color, canvasSize: sz, scale: scale)
         iconLayer.contentsScale = scale
     }
 
@@ -131,6 +139,7 @@ private final class TactileCircleButton: NSView {
         }
     }
 
+    override var mouseDownCanMoveWindow: Bool { false }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func updateTrackingAreas() {
@@ -173,10 +182,12 @@ private final class TactileCircleButton: NSView {
     }
 
     private func updateAppearance() {
+        let isDark = isDarkAppearance
+        let ink = HUDDesignTokens.primaryInk(isDark: isDark, alpha: 1.0)
         CATransaction.begin()
         CATransaction.setAnimationDuration(0.14)
-        bgLayer.backgroundColor = NSColor.white.withAlphaComponent(isHovered ? 0.14 : 0.0).cgColor
-        bgLayer.borderColor = NSColor.white.withAlphaComponent(isHovered ? 0.28 : 0.0).cgColor
+        bgLayer.backgroundColor = ink.withAlphaComponent(isHovered ? (isDark ? 0.14 : 0.08) : 0.0).cgColor
+        bgLayer.borderColor = ink.withAlphaComponent(isHovered ? (isDark ? 0.28 : 0.14) : 0.0).cgColor
         bgLayer.borderWidth = isHovered ? 0.75 : 0.5
         iconLayer.opacity = isHovered ? 1.0 : 0.90
         CATransaction.commit()
@@ -209,13 +220,22 @@ private final class TactileCircleButton: NSView {
 // MARK: - Circular Glass Icon Button (Pin / Settings / Close)
 
 @MainActor
+private final class FadeablePassthroughView: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard alphaValue >= 0.05 else { return nil }
+        return super.hitTest(point)
+    }
+}
+
+@MainActor
 private final class GlassIconCircleButton: NSView {
     private let glassSurface: AdaptiveGlassSurfaceView
     private let iconOverlayView = NSView()
     private let iconLayer = CALayer()
     private let badgeLayer = CALayer()
     private var symbolName: String
-    private var tintColor: NSColor = NSColor.white.withAlphaComponent(0.94)
+    private var customTintColor: NSColor?
+    private var isActiveBorder: Bool = false
     private let pointSize: CGFloat
     private let weight: NSFont.Weight
     private var backingScale: CGFloat = 2.0
@@ -253,31 +273,38 @@ private final class GlassIconCircleButton: NSView {
         iconOverlayView.layer?.addSublayer(iconLayer)
         updateSymbolTexture()
 
+        // Host badge directly on self.layer (masksToBounds == false) so circular glass mask never clips it
         badgeLayer.frame = CGRect(x: bounds.width - 6, y: bounds.height - 6, width: 7, height: 7)
         badgeLayer.cornerRadius = 3.5
         badgeLayer.backgroundColor = NSColor.systemOrange.cgColor
         badgeLayer.isHidden = true
-        iconOverlayView.layer?.addSublayer(badgeLayer)
+        layer?.addSublayer(badgeLayer)
     }
 
     func refreshMaterial() {
         glassSurface.rebuildMaterialSurface()
         iconOverlayView.removeFromSuperview()
         glassSurface.containerView.addSubview(iconOverlayView)
+        updateSymbolTexture()
     }
 
     func setSymbol(_ name: String, tint: NSColor? = nil, activeBorder: Bool = false) {
         self.symbolName = name
-        if let tint { self.tintColor = tint }
+        self.customTintColor = tint
+        self.isActiveBorder = activeBorder
+        updateBorderAndSymbol()
+    }
+
+    private func updateBorderAndSymbol() {
         glassSurface.setAccentBorder(
-            activeBorder ? NSColor(calibratedRed: 0.35, green: 0.78, blue: 1.0, alpha: 0.80) : nil
+            isActiveBorder ? NSColor.controlAccentColor.withAlphaComponent(0.85) : nil
         )
         updateSymbolTexture()
     }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        updateSymbolTexture()
+        updateBorderAndSymbol()
     }
 
     override func viewDidChangeBackingProperties() {
@@ -285,14 +312,20 @@ private final class GlassIconCircleButton: NSView {
         updateSymbolTexture()
     }
 
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        updateBorderAndSymbol()
+    }
+
     private func updateSymbolTexture() {
         let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
         backingScale = scale
+        let resolvedTint = customTintColor ?? HUDDesignTokens.primaryInk(isDark: isDarkAppearance, alpha: 0.92)
         iconLayer.contents = rasterizeRetinaSymbol(
             symbolName,
             pointSize: pointSize,
             weight: weight,
-            color: tintColor,
+            color: resolvedTint,
             canvasSize: bounds.size,
             scale: scale
         )
@@ -307,6 +340,7 @@ private final class GlassIconCircleButton: NSView {
         badgeLayer.isHidden = !show
     }
 
+    override var mouseDownCanMoveWindow: Bool { false }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func updateTrackingAreas() {
@@ -363,6 +397,7 @@ private final class ClickableAreaView: NSView {
         return bounds.contains(local) ? self : nil
     }
 
+    override var mouseDownCanMoveWindow: Bool { false }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func updateTrackingAreas() {
@@ -417,6 +452,7 @@ private final class HUDTimelineScrubber: NSView {
     private var durationVal: Double = 0
     private var dragTargetTime: Double = 0
     private var hoverFraction: CGFloat = -1
+    private var hasTrackVal: Bool = false
     private var capabilities: PlayerCapabilities = .fullNative
     private var clockMode: ClockMode = .exact
 
@@ -506,6 +542,7 @@ private final class HUDTimelineScrubber: NSView {
         }
     }
 
+    override var mouseDownCanMoveWindow: Bool { false }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func updateTrackingAreas() {
@@ -520,9 +557,38 @@ private final class HUDTimelineScrubber: NSView {
         capabilities.contains(.canSeek) && durationVal > 1.0 && !capabilities.contains(.isAdPlaying)
     }
 
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        refreshAppearanceColors()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        refreshAppearanceColors()
+    }
+
+    private func refreshAppearanceColors() {
+        let isDark = isDarkAppearance
+        let ink = HUDDesignTokens.primaryInk(isDark: isDark, alpha: 1.0)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        trackLayer.backgroundColor = ink.withAlphaComponent(isDark ? 0.20 : 0.16).cgColor
+        hoverFillLayer.backgroundColor = ink.withAlphaComponent(isDark ? 0.28 : 0.24).cgColor
+        fillLayer.backgroundColor = ink.withAlphaComponent(isInteractiveSeekable ? (isDark ? 0.90 : 0.82) : 0.35).cgColor
+        thumbLayer.backgroundColor = isDark ? NSColor.white.cgColor : NSColor(white: 0.12, alpha: 1.0).cgColor
+        CATransaction.commit()
+        let showThumb = (isHovered || isDragging) && isInteractiveSeekable
+        elapsedLabel.textColor = ink.withAlphaComponent(showThumb ? 0.90 : 0.60)
+        rightLabel.textColor = ink.withAlphaComponent(showThumb ? 0.82 : 0.60)
+        if hasTrackVal {
+            update(currentTime: currentTimeVal, duration: durationVal, capabilities: capabilities, clockMode: clockMode, hasTrack: hasTrackVal)
+        }
+    }
+
     func update(currentTime: Double, duration: Double, capabilities: PlayerCapabilities, clockMode: ClockMode, hasTrack: Bool) {
         self.capabilities = capabilities
         self.clockMode = clockMode
+        self.hasTrackVal = hasTrack
         self.durationVal = max(0, duration)
         if !isDragging {
             self.currentTimeVal = max(0, currentTime)
@@ -534,6 +600,8 @@ private final class HUDTimelineScrubber: NSView {
         }
         isHidden = false
 
+        let isDark = isDarkAppearance
+        let ink = HUDDesignTokens.primaryInk(isDark: isDark, alpha: 1.0)
         let shownTime = isDragging ? dragTargetTime : currentTimeVal
         let fraction: CGFloat = durationVal > 0.5 ? CGFloat(min(1.0, max(0.0, shownTime / durationVal))) : 0.0
 
@@ -541,24 +609,28 @@ private final class HUDTimelineScrubber: NSView {
         if capabilities.contains(.isAdPlaying) {
             statusPill.isHidden = false
             statusPill.title = "Ad Playing"
-            statusPill.layer?.backgroundColor = NSColor.systemYellow.withAlphaComponent(0.20).cgColor
-            statusPill.contentTintColor = NSColor(calibratedRed: 1.0, green: 0.88, blue: 0.4, alpha: 1.0)
+            statusPill.layer?.backgroundColor = NSColor.systemYellow.withAlphaComponent(isDark ? 0.22 : 0.28).cgColor
+            statusPill.contentTintColor = isDark
+                ? NSColor(calibratedRed: 1.0, green: 0.88, blue: 0.4, alpha: 1.0)
+                : NSColor(calibratedRed: 0.55, green: 0.38, blue: 0.0, alpha: 1.0)
             statusPill.isEnabled = false
             rightLabel.isHidden = true
             elapsedLabel.stringValue = formatClockTime(shownTime)
         } else if capabilities.contains(.requiresBrowserJS) {
             statusPill.isHidden = false
             statusPill.title = "Enable Sync"
-            statusPill.layer?.backgroundColor = NSColor.systemOrange.withAlphaComponent(0.24).cgColor
-            statusPill.contentTintColor = NSColor(calibratedRed: 1.0, green: 0.78, blue: 0.35, alpha: 1.0)
+            statusPill.layer?.backgroundColor = NSColor.systemOrange.withAlphaComponent(isDark ? 0.24 : 0.20).cgColor
+            statusPill.contentTintColor = isDark
+                ? NSColor(calibratedRed: 1.0, green: 0.78, blue: 0.35, alpha: 1.0)
+                : NSColor(calibratedRed: 0.72, green: 0.34, blue: 0.0, alpha: 1.0)
             statusPill.isEnabled = true
             rightLabel.isHidden = true
             elapsedLabel.stringValue = "~\(formatClockTime(shownTime))"
         } else if clockMode == .approximate {
             statusPill.isHidden = false
             statusPill.title = "Approx"
-            statusPill.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.12).cgColor
-            statusPill.contentTintColor = NSColor.white.withAlphaComponent(0.65)
+            statusPill.layer?.backgroundColor = ink.withAlphaComponent(0.12).cgColor
+            statusPill.contentTintColor = ink.withAlphaComponent(0.68)
             statusPill.isEnabled = false
             rightLabel.isHidden = true
             elapsedLabel.stringValue = "~\(formatClockTime(shownTime))"
@@ -584,14 +656,17 @@ private final class HUDTimelineScrubber: NSView {
         CATransaction.setDisableActions(true)
         trackLayer.bounds = CGRect(x: 0, y: 0, width: bounds.width, height: railH)
         trackLayer.cornerRadius = railH / 2.0
+        trackLayer.backgroundColor = ink.withAlphaComponent(isDark ? 0.20 : 0.16).cgColor
         fillLayer.bounds = CGRect(x: 0, y: 0, width: fillW, height: railH)
         fillLayer.cornerRadius = railH / 2.0
-        fillLayer.backgroundColor = NSColor.white.withAlphaComponent(isInteractiveSeekable ? 0.88 : 0.35).cgColor
+        fillLayer.backgroundColor = ink.withAlphaComponent(isInteractiveSeekable ? (isDark ? 0.90 : 0.82) : 0.35).cgColor
         thumbLayer.position = CGPoint(x: max(5, min(bounds.width - 5, fillW)), y: 17.0)
+        thumbLayer.backgroundColor = isDark ? NSColor.white.cgColor : NSColor(white: 0.12, alpha: 1.0).cgColor
 
         if isHovered && isInteractiveSeekable && !isDragging && hoverFraction >= 0 {
             hoverFillLayer.isHidden = false
             hoverFillLayer.bounds = CGRect(x: 0, y: 0, width: bounds.width * hoverFraction, height: railH)
+            hoverFillLayer.backgroundColor = ink.withAlphaComponent(isDark ? 0.28 : 0.24).cgColor
         } else {
             hoverFillLayer.isHidden = true
         }
@@ -599,14 +674,16 @@ private final class HUDTimelineScrubber: NSView {
     }
 
     private func setHoverVisuals(_ active: Bool) {
+        let isDark = isDarkAppearance
+        let ink = HUDDesignTokens.primaryInk(isDark: isDark, alpha: 1.0)
         let showThumb = active && isInteractiveSeekable
         CATransaction.begin()
         CATransaction.setAnimationDuration(0.14)
         thumbLayer.opacity = showThumb ? 1.0 : 0.0
         let scale: CGFloat = isDragging ? 1.2 : (showThumb ? 1.0 : 0.01)
         thumbLayer.transform = CATransform3DMakeScale(scale, scale, 1.0)
-        elapsedLabel.textColor = NSColor.white.withAlphaComponent(showThumb ? 0.90 : 0.55)
-        rightLabel.textColor = NSColor.white.withAlphaComponent(showThumb ? 0.80 : 0.55)
+        elapsedLabel.textColor = ink.withAlphaComponent(showThumb ? 0.92 : 0.60)
+        rightLabel.textColor = ink.withAlphaComponent(showThumb ? 0.84 : 0.60)
         CATransaction.commit()
     }
 
@@ -630,7 +707,7 @@ private final class HUDTimelineScrubber: NSView {
         } else {
             NSCursor.arrow.set()
         }
-        update(currentTime: currentTimeVal, duration: durationVal, capabilities: capabilities, clockMode: clockMode, hasTrack: true)
+        update(currentTime: currentTimeVal, duration: durationVal, capabilities: capabilities, clockMode: clockMode, hasTrack: hasTrackVal)
     }
 
     override func mouseExited(with event: NSEvent) {
@@ -639,7 +716,7 @@ private final class HUDTimelineScrubber: NSView {
         if !isDragging {
             NSCursor.arrow.set()
             setHoverVisuals(false)
-            update(currentTime: currentTimeVal, duration: durationVal, capabilities: capabilities, clockMode: clockMode, hasTrack: true)
+            update(currentTime: currentTimeVal, duration: durationVal, capabilities: capabilities, clockMode: clockMode, hasTrack: hasTrackVal)
         }
     }
 
@@ -648,7 +725,7 @@ private final class HUDTimelineScrubber: NSView {
         let pt = convert(event.locationInWindow, from: nil)
         if !rightLabel.isHidden && rightLabel.frame.contains(pt) {
             showTotalInsteadOfRemaining.toggle()
-            update(currentTime: currentTimeVal, duration: durationVal, capabilities: capabilities, clockMode: clockMode, hasTrack: true)
+            update(currentTime: currentTimeVal, duration: durationVal, capabilities: capabilities, clockMode: clockMode, hasTrack: hasTrackVal)
             return
         }
         guard isInteractiveSeekable else {
@@ -661,7 +738,7 @@ private final class HUDTimelineScrubber: NSView {
         let frac = max(0.0, min(1.0, Double(pt.x / max(1, bounds.width))))
         dragTargetTime = frac * durationVal
         setHoverVisuals(true)
-        update(currentTime: dragTargetTime, duration: durationVal, capabilities: capabilities, clockMode: clockMode, hasTrack: true)
+        update(currentTime: dragTargetTime, duration: durationVal, capabilities: capabilities, clockMode: clockMode, hasTrack: hasTrackVal)
     }
 
     override func mouseDragged(with event: NSEvent) {
@@ -669,7 +746,7 @@ private final class HUDTimelineScrubber: NSView {
         let pt = convert(event.locationInWindow, from: nil)
         let frac = max(0.0, min(1.0, Double(pt.x / max(1, bounds.width))))
         dragTargetTime = frac * durationVal
-        update(currentTime: dragTargetTime, duration: durationVal, capabilities: capabilities, clockMode: clockMode, hasTrack: true)
+        update(currentTime: dragTargetTime, duration: durationVal, capabilities: capabilities, clockMode: clockMode, hasTrack: hasTrackVal)
     }
 
     override func mouseUp(with event: NSEvent) {
@@ -679,17 +756,17 @@ private final class HUDTimelineScrubber: NSView {
         onCommitSeek?(dragTargetTime)
         NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
         setHoverVisuals(isHovered)
-        update(currentTime: currentTimeVal, duration: durationVal, capabilities: capabilities, clockMode: clockMode, hasTrack: true)
+        update(currentTime: currentTimeVal, duration: durationVal, capabilities: capabilities, clockMode: clockMode, hasTrack: hasTrackVal)
     }
 }
 
-// MARK: - Guided 10-Second Browser Full-Sync Onboarding Overlay
+    // MARK: - Guided Browser Full-Sync Onboarding Overlay (Adaptive Dark/Light + Liquid Glass)
 
 @MainActor
 private final class HUDBrowserSyncOverlay: NSView {
-    private let cardEffect = NSVisualEffectView()
-    private let cardTintLayer = CALayer()
-    private let cardBorderLayer = CAShapeLayer()
+    private var cardGlass: AdaptiveGlassSurfaceView!
+    private let boxView = NSView()
+    private let closeBtn = NSButton(frame: .zero)
     private let titleLabel = NSTextField(labelWithString: "Enable Full Sync")
     private let subtitleLabel = NSTextField(labelWithString: "Pinned until enabled — auto-detects as soon as you tick the box.")
     private let stepsLabel = NSTextField(wrappingLabelWithString: "")
@@ -726,9 +803,18 @@ private final class HUDBrowserSyncOverlay: NSView {
         super.removeFromSuperview()
     }
 
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        applyAppearanceColors()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyAppearanceColors()
+    }
+
     private func setup() {
         wantsLayer = true
-        layer?.backgroundColor = NSColor.black.withAlphaComponent(0.45).cgColor
         layer?.cornerRadius = HUDDesignTokens.panelCornerRadius
         layer?.cornerCurve = .continuous
 
@@ -738,89 +824,89 @@ private final class HUDBrowserSyncOverlay: NSView {
         let innerR = HUDDesignTokens.modalInnerBoxCornerRadius
         let cardFrame = NSRect(x: (bounds.width - cardW) / 2.0, y: (bounds.height - cardH) / 2.0, width: cardW, height: cardH)
 
-        cardEffect.frame = cardFrame
-        cardEffect.material = .hudWindow
-        cardEffect.blendingMode = .withinWindow
-        cardEffect.state = .active
-        cardEffect.wantsLayer = true
-        cardEffect.layer?.cornerRadius = cardR
-        cardEffect.layer?.cornerCurve = .continuous
-        cardEffect.layer?.masksToBounds = true
-
-        cardTintLayer.frame = cardEffect.bounds
-        cardTintLayer.backgroundColor = HUDDesignTokens.smokyGlassTint(alpha: 0.86).cgColor
-        cardEffect.layer?.addSublayer(cardTintLayer)
-
-        cardBorderLayer.frame = cardEffect.bounds
-        cardBorderLayer.path = CGPath(roundedRect: cardEffect.bounds.insetBy(dx: 0.5, dy: 0.5), cornerWidth: max(0, cardR - 0.5), cornerHeight: max(0, cardR - 0.5), transform: nil)
-        cardBorderLayer.fillColor = NSColor.clear.cgColor
-        cardBorderLayer.strokeColor = NSColor.white.withAlphaComponent(0.28).cgColor
-        cardBorderLayer.lineWidth = 0.75
-        cardBorderLayer.contentsScale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
-        cardEffect.layer?.addSublayer(cardBorderLayer)
-        addSubview(cardEffect)
+        cardGlass = AdaptiveGlassSurfaceView(frame: cardFrame, cornerRadius: cardR, darkTintAlpha: 0.72, usesClearGlass: false)
+        addSubview(cardGlass)
+        let host = cardGlass.containerView
 
         titleLabel.frame = NSRect(x: 16, y: cardH - 30, width: 380, height: 18)
         titleLabel.font = NSFont.systemFont(ofSize: 13.5, weight: .bold)
-        titleLabel.textColor = .white
-        cardEffect.addSubview(titleLabel)
+        host.addSubview(titleLabel)
 
         subtitleLabel.frame = NSRect(x: 16, y: cardH - 47, width: 400, height: 14)
         subtitleLabel.font = NSFont.systemFont(ofSize: 10.5)
-        subtitleLabel.textColor = NSColor.white.withAlphaComponent(0.72)
-        cardEffect.addSubview(subtitleLabel)
+        host.addSubview(subtitleLabel)
 
-        let closeBtn = NSButton(frame: NSRect(x: cardW - 32, y: cardH - 30, width: 20, height: 20))
+        closeBtn.frame = NSRect(x: cardW - 32, y: cardH - 30, width: 20, height: 20)
         closeBtn.isBordered = false
         closeBtn.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: "Close")
-        closeBtn.contentTintColor = NSColor.white.withAlphaComponent(0.75)
         closeBtn.target = self
         closeBtn.action = #selector(laterTapped)
-        cardEffect.addSubview(closeBtn)
+        host.addSubview(closeBtn)
 
-        let box = NSView(frame: NSRect(x: 16, y: 58, width: cardW - 32, height: 98))
-        box.wantsLayer = true
-        box.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.32).cgColor
-        box.layer?.cornerRadius = innerR
-        box.layer?.cornerCurve = .continuous
-        box.layer?.borderWidth = 0.5
-        box.layer?.borderColor = NSColor.white.withAlphaComponent(0.14).cgColor
+        boxView.frame = NSRect(x: 16, y: 58, width: cardW - 32, height: 98)
+        boxView.wantsLayer = true
+        boxView.layer?.cornerRadius = innerR
+        boxView.layer?.cornerCurve = .continuous
+        boxView.layer?.borderWidth = 0.5
 
-        stepsLabel.frame = NSRect(x: 11, y: 24, width: box.bounds.width - 22, height: 66)
+        stepsLabel.frame = NSRect(x: 11, y: 24, width: boxView.bounds.width - 22, height: 66)
         stepsLabel.font = NSFont.systemFont(ofSize: 11, weight: .medium)
-        stepsLabel.textColor = NSColor.white.withAlphaComponent(0.96)
-        box.addSubview(stepsLabel)
+        boxView.addSubview(stepsLabel)
 
-        hintLabel.frame = NSRect(x: 11, y: 6, width: box.bounds.width - 22, height: 15)
+        hintLabel.frame = NSRect(x: 11, y: 6, width: boxView.bounds.width - 22, height: 15)
         hintLabel.font = NSFont.systemFont(ofSize: 10, weight: .medium)
-        hintLabel.textColor = NSColor(calibratedRed: 0.48, green: 0.82, blue: 1.0, alpha: 0.95)
-        box.addSubview(hintLabel)
-        cardEffect.addSubview(box)
+        boxView.addSubview(hintLabel)
+        host.addSubview(boxView)
 
         statusLabel.frame = NSRect(x: 16, y: 40, width: cardW - 32, height: 15)
         statusLabel.font = NSFont.systemFont(ofSize: 10.5, weight: .medium)
-        statusLabel.textColor = NSColor(calibratedRed: 1.0, green: 0.72, blue: 0.35, alpha: 1.0)
         statusLabel.isHidden = true
-        cardEffect.addSubview(statusLabel)
+        host.addSubview(statusLabel)
 
         laterBtn.frame = NSRect(x: 16, y: 10, width: 70, height: 26)
         laterBtn.bezelStyle = .rounded
         laterBtn.target = self
         laterBtn.action = #selector(laterTapped)
-        cardEffect.addSubview(laterBtn)
+        host.addSubview(laterBtn)
 
         openBrowserBtn.frame = NSRect(x: cardW - 216, y: 10, width: 110, height: 26)
         openBrowserBtn.bezelStyle = .rounded
         openBrowserBtn.target = self
         openBrowserBtn.action = #selector(openBrowserTapped)
-        cardEffect.addSubview(openBrowserBtn)
+        host.addSubview(openBrowserBtn)
 
         recheckBtn.frame = NSRect(x: cardW - 100, y: 10, width: 84, height: 26)
         recheckBtn.bezelStyle = .rounded
         recheckBtn.keyEquivalent = "\r"
         recheckBtn.target = self
         recheckBtn.action = #selector(recheckTapped)
-        cardEffect.addSubview(recheckBtn)
+        host.addSubview(recheckBtn)
+
+        applyAppearanceColors()
+    }
+
+    private func applyAppearanceColors() {
+        let isDark = isDarkAppearance
+        let ink = HUDDesignTokens.primaryInk(isDark: isDark, alpha: 1.0)
+        layer?.backgroundColor = NSColor.black.withAlphaComponent(isDark ? 0.42 : 0.16).cgColor
+        titleLabel.textColor = ink
+        subtitleLabel.textColor = ink.withAlphaComponent(0.70)
+        closeBtn.contentTintColor = ink.withAlphaComponent(0.75)
+        stepsLabel.textColor = ink.withAlphaComponent(0.95)
+        boxView.layer?.backgroundColor = ink.withAlphaComponent(isDark ? 0.08 : 0.06).cgColor
+        boxView.layer?.borderColor = ink.withAlphaComponent(isDark ? 0.14 : 0.12).cgColor
+        if !isUnlocked {
+            hintLabel.textColor = isDark
+                ? NSColor(calibratedRed: 0.48, green: 0.82, blue: 1.0, alpha: 0.95)
+                : NSColor.systemBlue
+        }
+    }
+
+    private func shakeCard() {
+        let anim = CAKeyframeAnimation(keyPath: "transform.translation.x")
+        anim.values = [0, -5, 5, -4, 4, 0]
+        anim.duration = 0.28
+        cardGlass.layer?.add(anim, forKey: "shake")
     }
 
     func configure(forBundleID bundleID: String) {
@@ -861,6 +947,7 @@ private final class HUDBrowserSyncOverlay: NSView {
         RunLoop.main.add(t, forMode: .common)
     }
 
+    override var mouseDownCanMoveWindow: Bool { false }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func scrollWheel(with event: NSEvent) {}
 
@@ -880,10 +967,11 @@ private final class HUDBrowserSyncOverlay: NSView {
     private func performCheck(manual: Bool) {
         guard !isChecking, !isUnlocked else { return }
         isChecking = true
+        let isDark = isDarkAppearance
         if manual {
             recheckBtn.isEnabled = false
             statusLabel.isHidden = false
-            statusLabel.textColor = NSColor.white.withAlphaComponent(0.75)
+            statusLabel.textColor = HUDDesignTokens.primaryInk(isDark: isDark, alpha: 0.75)
             statusLabel.stringValue = "Checking browser connection..."
         }
 
@@ -893,13 +981,15 @@ private final class HUDBrowserSyncOverlay: NSView {
             guard let self else { return }
             self.isChecking = false
             self.recheckBtn.isEnabled = true
+            let dark = self.isDarkAppearance
             if unlocked {
                 self.isUnlocked = true
                 self.stopAutoCheck()
-                self.hintLabel.textColor = NSColor(calibratedRed: 0.35, green: 0.92, blue: 0.55, alpha: 1.0)
+                let okColor = dark ? NSColor(calibratedRed: 0.35, green: 0.92, blue: 0.55, alpha: 1.0) : NSColor.systemGreen
+                self.hintLabel.textColor = okColor
                 self.hintLabel.stringValue = "✓ Connected! Full Sync & Seeking Unlocked!"
                 self.statusLabel.isHidden = false
-                self.statusLabel.textColor = NSColor(calibratedRed: 0.35, green: 0.92, blue: 0.55, alpha: 1.0)
+                self.statusLabel.textColor = okColor
                 self.statusLabel.stringValue = "✓ Full Sync & Seeking Enabled!"
                 NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.85) { [weak self] in
@@ -907,18 +997,11 @@ private final class HUDBrowserSyncOverlay: NSView {
                 }
             } else if manual {
                 self.statusLabel.isHidden = false
-                self.statusLabel.textColor = NSColor(calibratedRed: 1.0, green: 0.72, blue: 0.35, alpha: 1.0)
+                self.statusLabel.textColor = dark ? NSColor(calibratedRed: 1.0, green: 0.72, blue: 0.35, alpha: 1.0) : NSColor.systemOrange
                 self.statusLabel.stringValue = "Not enabled yet — tick the checkbox above; this card detects it automatically."
                 self.shakeCard()
             }
         }
-    }
-
-    private func shakeCard() {
-        let anim = CAKeyframeAnimation(keyPath: "transform.translation.x")
-        anim.values = [0, -5, 5, -4, 4, 0]
-        anim.duration = 0.28
-        cardEffect.layer?.add(anim, forKey: "shake")
     }
 }
 
@@ -926,9 +1009,8 @@ private final class HUDBrowserSyncOverlay: NSView {
 
 @MainActor
 private final class HUDUpdateModalOverlay: NSView {
-    private let cardEffect = NSVisualEffectView()
-    private let cardTintLayer = CALayer()
-    private let cardBorderLayer = CAShapeLayer()
+    private var cardGlass: AdaptiveGlassSurfaceView!
+    private let titleLabel = NSTextField(labelWithString: "Software Update")
     private let versionPillLabel = NSTextField(labelWithString: "")
     private let subtitleLabel = NSTextField(labelWithString: "")
     private let closeBtn = NSButton(frame: .zero)
@@ -955,13 +1037,16 @@ private final class HUDUpdateModalOverlay: NSView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
-        cardBorderLayer.contentsScale = scale
+        applyAppearanceColors()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyAppearanceColors()
     }
 
     private func setup() {
         wantsLayer = true
-        layer?.backgroundColor = NSColor.black.withAlphaComponent(0.35).cgColor
         layer?.cornerRadius = HUDDesignTokens.panelCornerRadius
         layer?.cornerCurve = .continuous
 
@@ -971,27 +1056,9 @@ private final class HUDUpdateModalOverlay: NSView {
         let innerR = HUDDesignTokens.modalInnerBoxCornerRadius
         let cardFrame = NSRect(x: (bounds.width - cardW) / 2.0, y: (bounds.height - cardH) / 2.0, width: cardW, height: cardH)
 
-        cardEffect.frame = cardFrame
-        cardEffect.material = .hudWindow
-        cardEffect.blendingMode = .withinWindow
-        cardEffect.state = .active
-        cardEffect.wantsLayer = true
-        cardEffect.layer?.cornerRadius = cardR
-        cardEffect.layer?.cornerCurve = .continuous
-        cardEffect.layer?.masksToBounds = true
-
-        cardTintLayer.frame = cardEffect.bounds
-        cardTintLayer.backgroundColor = HUDDesignTokens.smokyGlassTint(alpha: 0.82).cgColor
-        cardEffect.layer?.addSublayer(cardTintLayer)
-
-        cardBorderLayer.frame = cardEffect.bounds
-        cardBorderLayer.path = CGPath(roundedRect: cardEffect.bounds.insetBy(dx: 0.5, dy: 0.5), cornerWidth: max(0, cardR - 0.5), cornerHeight: max(0, cardR - 0.5), transform: nil)
-        cardBorderLayer.fillColor = NSColor.clear.cgColor
-        cardBorderLayer.strokeColor = NSColor.white.withAlphaComponent(0.28).cgColor
-        cardBorderLayer.lineWidth = 0.75
-        cardBorderLayer.contentsScale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
-        cardEffect.layer?.addSublayer(cardBorderLayer)
-        addSubview(cardEffect)
+        cardGlass = AdaptiveGlassSurfaceView(frame: cardFrame, cornerRadius: cardR, darkTintAlpha: 0.72, usesClearGlass: false)
+        addSubview(cardGlass)
+        let host = cardGlass.containerView
 
         let iconView = NSImageView(frame: NSRect(x: 16, y: cardH - 16 - 44, width: 44, height: 44))
         iconView.image = NSApp.applicationIconImage
@@ -999,48 +1066,41 @@ private final class HUDUpdateModalOverlay: NSView {
         iconView.layer?.cornerRadius = innerR
         iconView.layer?.cornerCurve = .continuous
         iconView.layer?.masksToBounds = true
-        cardEffect.addSubview(iconView)
+        host.addSubview(iconView)
 
-        let titleLabel = NSTextField(labelWithString: "Software Update")
         titleLabel.frame = NSRect(x: 72, y: cardH - 36, width: 130, height: 18)
         titleLabel.font = NSFont.systemFont(ofSize: 13.5, weight: .bold)
-        titleLabel.textColor = .white
-        cardEffect.addSubview(titleLabel)
+        host.addSubview(titleLabel)
 
         versionPillLabel.frame = NSRect(x: 206, y: cardH - 36, width: 64, height: 17)
         versionPillLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .semibold)
-        versionPillLabel.textColor = NSColor(calibratedRed: 0.4, green: 0.8, blue: 1.0, alpha: 1.0)
         versionPillLabel.alignment = .center
         versionPillLabel.wantsLayer = true
-        versionPillLabel.layer?.backgroundColor = NSColor(calibratedRed: 0.1, green: 0.5, blue: 1.0, alpha: 0.22).cgColor
         versionPillLabel.layer?.cornerRadius = 8.5
-        cardEffect.addSubview(versionPillLabel)
+        host.addSubview(versionPillLabel)
 
         subtitleLabel.frame = NSRect(x: 72, y: cardH - 56, width: 295, height: 15)
         subtitleLabel.font = NSFont.systemFont(ofSize: 11)
-        subtitleLabel.textColor = NSColor.white.withAlphaComponent(0.72)
         subtitleLabel.lineBreakMode = .byTruncatingTail
-        cardEffect.addSubview(subtitleLabel)
+        host.addSubview(subtitleLabel)
 
         closeBtn.frame = NSRect(x: cardW - 36, y: cardH - 36, width: 20, height: 20)
         closeBtn.isBordered = false
         closeBtn.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: "Dismiss")
         closeBtn.imageScaling = .scaleProportionallyDown
-        closeBtn.contentTintColor = NSColor.white.withAlphaComponent(0.75)
         closeBtn.target = self
         closeBtn.action = #selector(dismissTapped)
-        cardEffect.addSubview(closeBtn)
+        host.addSubview(closeBtn)
 
         notesScroll.frame = NSRect(x: 16, y: 54, width: cardW - 32, height: 74)
         notesScroll.hasVerticalScroller = true
         notesScroll.hasHorizontalScroller = false
         notesScroll.autohidesScrollers = true
         notesScroll.drawsBackground = true
-        notesScroll.backgroundColor = NSColor.black.withAlphaComponent(0.28)
         notesScroll.wantsLayer = true
-        notesScroll.layer?.cornerRadius = 9
+        notesScroll.layer?.cornerRadius = innerR
+        notesScroll.layer?.cornerCurve = .continuous
         notesScroll.layer?.borderWidth = 0.5
-        notesScroll.layer?.borderColor = NSColor.white.withAlphaComponent(0.10).cgColor
 
         let contentSize = notesScroll.contentSize
         notesTextView.frame = NSRect(origin: .zero, size: contentSize)
@@ -1055,24 +1115,20 @@ private final class HUDUpdateModalOverlay: NSView {
         notesTextView.isSelectable = true
         notesTextView.drawsBackground = false
         notesTextView.font = NSFont.systemFont(ofSize: 11)
-        notesTextView.textColor = NSColor.white.withAlphaComponent(0.88)
         notesTextView.textContainerInset = NSSize(width: 6, height: 6)
         notesScroll.documentView = notesTextView
-        cardEffect.addSubview(notesScroll)
+        host.addSubview(notesScroll)
 
         progressContainer.frame = NSRect(x: 16, y: 54, width: cardW - 32, height: 54)
         progressContainer.wantsLayer = true
-        progressContainer.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.28).cgColor
-        progressContainer.layer?.cornerRadius = 9
+        progressContainer.layer?.cornerRadius = innerR
+        progressContainer.layer?.cornerCurve = .continuous
         progressTitle.frame = NSRect(x: 12, y: 28, width: 200, height: 16)
         progressTitle.font = NSFont.systemFont(ofSize: 11, weight: .medium)
-        progressTitle.textColor = NSColor.white.withAlphaComponent(0.8)
         progressPercent.frame = NSRect(x: cardW - 104, y: 28, width: 60, height: 16)
         progressPercent.alignment = .right
         progressPercent.font = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .semibold)
-        progressPercent.textColor = .white
         progressTrack.frame = CGRect(x: 12, y: 12, width: cardW - 56, height: 6)
-        progressTrack.backgroundColor = NSColor.white.withAlphaComponent(0.14).cgColor
         progressTrack.cornerRadius = 3
         progressFill.frame = CGRect(x: 0, y: 0, width: 6, height: 6)
         progressFill.cornerRadius = 3
@@ -1087,7 +1143,7 @@ private final class HUDUpdateModalOverlay: NSView {
         progressContainer.addSubview(progressTitle)
         progressContainer.addSubview(progressPercent)
         progressContainer.isHidden = true
-        cardEffect.addSubview(progressContainer)
+        host.addSubview(progressContainer)
 
         installingSpinner.style = .spinning
         installingSpinner.controlSize = .small
@@ -1095,23 +1151,43 @@ private final class HUDUpdateModalOverlay: NSView {
         installingSpinner.isHidden = true
         installingLabel.frame = NSRect(x: 138, y: 73, width: 220, height: 18)
         installingLabel.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
-        installingLabel.textColor = NSColor.white.withAlphaComponent(0.85)
         installingLabel.isHidden = true
-        cardEffect.addSubview(installingSpinner)
-        cardEffect.addSubview(installingLabel)
+        host.addSubview(installingSpinner)
+        host.addSubview(installingLabel)
 
         laterButton.frame = NSRect(x: 16, y: 14, width: 78, height: 28)
         laterButton.bezelStyle = .rounded
         laterButton.target = self
         laterButton.action = #selector(laterOrCancelTapped)
-        cardEffect.addSubview(laterButton)
+        host.addSubview(laterButton)
 
         updateNowButton.frame = NSRect(x: cardW - 122, y: 14, width: 106, height: 28)
         updateNowButton.bezelStyle = .rounded
         updateNowButton.keyEquivalent = "\r"
         updateNowButton.target = self
         updateNowButton.action = #selector(updateNowTapped)
-        cardEffect.addSubview(updateNowButton)
+        host.addSubview(updateNowButton)
+
+        applyAppearanceColors()
+    }
+
+    private func applyAppearanceColors() {
+        let isDark = isDarkAppearance
+        let ink = HUDDesignTokens.primaryInk(isDark: isDark, alpha: 1.0)
+        layer?.backgroundColor = NSColor.black.withAlphaComponent(isDark ? 0.35 : 0.14).cgColor
+        titleLabel.textColor = ink
+        versionPillLabel.textColor = isDark ? NSColor(calibratedRed: 0.4, green: 0.8, blue: 1.0, alpha: 1.0) : NSColor.systemBlue
+        versionPillLabel.layer?.backgroundColor = NSColor.systemBlue.withAlphaComponent(isDark ? 0.22 : 0.14).cgColor
+        subtitleLabel.textColor = ink.withAlphaComponent(0.72)
+        closeBtn.contentTintColor = ink.withAlphaComponent(0.75)
+        notesScroll.backgroundColor = ink.withAlphaComponent(isDark ? 0.08 : 0.05)
+        notesScroll.layer?.borderColor = ink.withAlphaComponent(0.12).cgColor
+        notesTextView.textColor = ink.withAlphaComponent(0.88)
+        progressContainer.layer?.backgroundColor = ink.withAlphaComponent(isDark ? 0.08 : 0.05).cgColor
+        progressTitle.textColor = ink.withAlphaComponent(0.82)
+        progressPercent.textColor = ink
+        progressTrack.backgroundColor = ink.withAlphaComponent(0.15).cgColor
+        installingLabel.textColor = ink.withAlphaComponent(0.85)
     }
 
     func refreshState() {
@@ -1185,18 +1261,19 @@ private final class HUDUpdateModalOverlay: NSView {
         }
     }
 
+    override var mouseDownCanMoveWindow: Bool { false }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func scrollWheel(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
-        if cardEffect.frame.contains(pt), !notesScroll.isHidden {
+        if cardGlass.frame.contains(pt), !notesScroll.isHidden {
             notesScroll.scrollWheel(with: event)
         }
     }
 
     override func mouseDown(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
-        if !cardEffect.frame.contains(pt) {
+        if !cardGlass.frame.contains(pt) {
             switch LyricsCoreEngine.shared.updateState {
             case .downloading, .installing:
                 return
@@ -1230,6 +1307,7 @@ final class HUDContentView: NSView {
     private let artContentLayer = CALayer()
     private let artImageLayer = CALayer()
     private let artPlaceholderLayer = CALayer()
+    private let artPlaceholderGrad = CAGradientLayer()
     private let artSymbolLayer = CALayer()
     private let sourceBadgeView = NSImageView(frame: NSRect(x: 121, y: 122, width: 20, height: 20))
 
@@ -1244,8 +1322,8 @@ final class HUDContentView: NSView {
     private let nextBtn = TactileCircleButton(frame: NSRect(x: 110, y: 16, width: 30, height: 30), symbolName: "forward.fill", iconSize: 14)
 
     // Auto-Fading Top-Right Controls: [Pin] [Settings] [Close]
-    // On macOS 26+, batched in NSGlassEffectContainerView for single-pass WindowServer glass compositing
-    private let topControlsContainer = NSView(frame: NSRect(x: 366, y: 194, width: 106, height: 38))
+    // FadeablePassthroughView ensures invisible controls never intercept lyric clicks!
+    private let topControlsContainer = FadeablePassthroughView(frame: NSRect(x: 366, y: 194, width: 106, height: 38))
     private let topControlsButtonsHost = NSView(frame: NSRect(x: 0, y: 0, width: 106, height: 38))
     private var topControlsGlassBatcher: NSView?
     private let pinBtn = GlassIconCircleButton(frame: NSRect(x: 6, y: 6, width: 26, height: 26), symbolName: "pin", pointSize: 11, weight: .semibold)
@@ -1262,6 +1340,7 @@ final class HUDContentView: NSView {
     private let toastView = AdaptiveGlassSurfaceView(frame: NSRect(x: 215, y: 18, width: 210, height: 24), cornerRadius: 12, darkTintAlpha: 0.52, usesClearGlass: false)
     private let toastLabel = NSTextField(labelWithString: "")
     private var toastTimer: Timer?
+    private var lastControlsFadeReschedule: CFTimeInterval = 0
 
     private var hudTrackingAreaRef: NSTrackingArea?
     private var controlsFadeTimer: Timer?
@@ -1282,6 +1361,7 @@ final class HUDContentView: NSView {
     var onTogglePin: (() -> Void)?
     var onTemporaryPinForSetup: (() -> Void)?
 
+    override var mouseDownCanMoveWindow: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override init(frame frameRect: NSRect) {
@@ -1309,27 +1389,26 @@ final class HUDContentView: NSView {
         artButton.layer?.masksToBounds = false
         artButton.isOverlayBlocking = modalCheck
 
+        let artR = HUDDesignTokens.albumArtCornerRadius
         artContentLayer.bounds = artButton.bounds
         artContentLayer.anchorPoint = CGPoint(x: 0.5, y: 0.5)
         artContentLayer.position = CGPoint(x: artButton.bounds.width / 2.0, y: artButton.bounds.height / 2.0)
-        artContentLayer.cornerRadius = HUDDesignTokens.albumArtCornerRadius
+        artContentLayer.cornerRadius = artR
         artContentLayer.cornerCurve = .continuous
         artContentLayer.masksToBounds = true
         artContentLayer.borderWidth = 0.75
-        artContentLayer.borderColor = NSColor.white.withAlphaComponent(0.20).cgColor
         artButton.layer?.shadowColor = NSColor.black.cgColor
-        artButton.layer?.shadowOpacity = 0.32
-        artButton.layer?.shadowRadius = 8.0
+        artButton.layer?.shadowOpacity = 0.28
+        artButton.layer?.shadowRadius = 7.0
         artButton.layer?.shadowOffset = CGSize(width: 0, height: -3)
+        artButton.layer?.shadowPath = CGPath(roundedRect: artButton.bounds, cornerWidth: artR, cornerHeight: artR, transform: nil)
         artButton.layer?.addSublayer(artContentLayer)
 
-        let grad = CAGradientLayer()
-        grad.frame = artButton.bounds
-        grad.colors = [NSColor.white.withAlphaComponent(0.08).cgColor, NSColor.white.withAlphaComponent(0.03).cgColor]
-        grad.startPoint = CGPoint(x: 0, y: 1)
-        grad.endPoint = CGPoint(x: 1, y: 0)
+        artPlaceholderGrad.frame = artButton.bounds
+        artPlaceholderGrad.startPoint = CGPoint(x: 0, y: 1)
+        artPlaceholderGrad.endPoint = CGPoint(x: 1, y: 0)
         artPlaceholderLayer.frame = artButton.bounds
-        artPlaceholderLayer.addSublayer(grad)
+        artPlaceholderLayer.addSublayer(artPlaceholderGrad)
 
         let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
         artSymbolLayer.frame = artButton.bounds
@@ -1528,8 +1607,8 @@ final class HUDContentView: NSView {
         nc.addObserver(self, selector: #selector(handleUpdateStateChanged), name: LyricsCoreEngine.updateStateDidChangeNotification, object: nil)
         nc.addObserver(self, selector: #selector(handleOffsetChanged), name: LyricsCoreEngine.lyricsOffsetDidChangeNotification, object: nil)
         nc.addObserver(self, selector: #selector(handleCapabilitiesChanged), name: LyricsCoreEngine.capabilitiesDidChangeNotification, object: nil)
-        nc.addObserver(self, selector: #selector(handleOpenBrowserSync), name: Notification.Name("OpenBrowserSyncSetup"), object: nil)
 
+        applyAppearanceColors()
         refreshAll()
         refreshUpdateModal()
     }
@@ -1585,6 +1664,11 @@ final class HUDContentView: NSView {
     }
 
     private func scheduleTopControlsFadeOut() {
+        let now = CACurrentMediaTime()
+        if controlsFadeTimer != nil && (now - lastControlsFadeReschedule) < 0.25 {
+            return
+        }
+        lastControlsFadeReschedule = now
         controlsFadeTimer?.invalidate()
         let t = Timer.scheduledTimer(withTimeInterval: 2.0, repeats: false) { [weak self] _ in
             DispatchQueue.main.async {
@@ -1636,8 +1720,14 @@ final class HUDContentView: NSView {
 
     func setPinnedUI(_ pinned: Bool) {
         self.isPinned = pinned
-        let accent = NSColor(calibratedRed: 0.40, green: 0.82, blue: 1.0, alpha: 1.0)
-        pinBtn.setSymbol(pinned ? "pin.fill" : "pin", tint: pinned ? accent : NSColor.white.withAlphaComponent(0.92), activeBorder: pinned)
+        pinBtn.setSymbol(
+            pinned ? "pin.fill" : "pin",
+            tint: pinned ? NSColor.controlAccentColor : nil,
+            activeBorder: pinned
+        )
+        if !isTopControlsVisible {
+            fadeOutTopControls(duration: 0.20)
+        }
         if pinned {
             showToast("Pinned Always on Top (Drag to move)")
         } else {
@@ -1702,7 +1792,7 @@ final class HUDContentView: NSView {
                 self?.dismissBrowserSyncModal()
                 self?.showToast("✓ Full Sync & Seeking Ready")
             }
-            addSubview(overlay)
+            addSubview(overlay, positioned: .below, relativeTo: toastView)
             browserSyncModal = overlay
         }
         browserSyncModal?.configure(forBundleID: bid)
@@ -1796,7 +1886,9 @@ final class HUDContentView: NSView {
     }
 
     func refreshGlassAppearance() {
-        artContentLayer.cornerRadius = HUDDesignTokens.albumArtCornerRadius
+        let artR = HUDDesignTokens.albumArtCornerRadius
+        artContentLayer.cornerRadius = artR
+        artButton.layer?.shadowPath = CGPath(roundedRect: artButton.bounds, cornerWidth: artR, cornerHeight: artR, transform: nil)
         sourceBadgeView.layer?.cornerRadius = HUDDesignTokens.sourceBadgeCornerRadius
         pinBtn.refreshMaterial()
         settingsBtn.refreshMaterial()
@@ -1810,6 +1902,37 @@ final class HUDContentView: NSView {
         toastView.rebuildMaterialSurface()
         toastLabel.removeFromSuperview()
         toastView.containerView.addSubview(toastLabel)
+        applyAppearanceColors()
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        applyAppearanceColors()
+        refreshBackingScaleTextures()
+    }
+
+    private func applyAppearanceColors() {
+        let isDark = isDarkAppearance
+        let ink = HUDDesignTokens.primaryInk(isDark: isDark, alpha: 1.0)
+        let sec = HUDDesignTokens.secondaryInk(isDark: isDark, alpha: 0.72)
+        titleLabel.textColor = ink
+        artistLabel.textColor = sec
+        toastLabel.textColor = ink
+        for btn in [offsetMinusBtn, offsetValueBtn, offsetPlusBtn] {
+            btn.contentTintColor = ink.withAlphaComponent(0.92)
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        artContentLayer.borderColor = isDark
+            ? NSColor.white.withAlphaComponent(0.20).cgColor
+            : NSColor.black.withAlphaComponent(0.10).cgColor
+        artPlaceholderGrad.colors = [
+            ink.withAlphaComponent(isDark ? 0.08 : 0.06).cgColor,
+            ink.withAlphaComponent(isDark ? 0.03 : 0.02).cgColor
+        ]
+        sourceBadgeView.layer?.borderColor = (isDark ? NSColor(white: 0.14, alpha: 0.92) : NSColor(white: 0.96, alpha: 0.95)).cgColor
+        sourceBadgeView.layer?.backgroundColor = (isDark ? NSColor(white: 0.16, alpha: 0.95) : NSColor(white: 0.98, alpha: 0.96)).cgColor
+        CATransaction.commit()
     }
 
     func tickScrubberNow() {
@@ -1863,6 +1986,7 @@ final class HUDContentView: NSView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        applyAppearanceColors()
         refreshBackingScaleTextures()
     }
 
@@ -1879,7 +2003,7 @@ final class HUDContentView: NSView {
             "play.fill",
             pointSize: 32,
             weight: .regular,
-            color: NSColor.white.withAlphaComponent(0.45),
+            color: HUDDesignTokens.primaryInk(isDark: isDarkAppearance, alpha: 0.42),
             canvasSize: artButton.bounds.size,
             scale: scale
         )
@@ -1951,7 +2075,7 @@ final class HUDContentView: NSView {
         if eng.showUpdateModal {
             if updateModal == nil {
                 let overlay = HUDUpdateModalOverlay(frame: bounds)
-                addSubview(overlay)
+                addSubview(overlay, positioned: .below, relativeTo: toastView)
                 updateModal = overlay
             }
             updateModal?.refreshState()

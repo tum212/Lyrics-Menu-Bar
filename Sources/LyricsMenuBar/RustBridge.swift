@@ -228,6 +228,7 @@ private struct RustUpdateCheckOutcome: Decodable {
     let releaseNotes: String
     let downloadUrl: String
     let endpoints: RustEndpoints?
+    let error: String?
 
     enum CodingKeys: String, CodingKey {
         case version
@@ -235,6 +236,7 @@ private struct RustUpdateCheckOutcome: Decodable {
         case releaseNotes = "release_notes"
         case downloadUrl = "download_url"
         case endpoints
+        case error
     }
 }
 
@@ -310,33 +312,36 @@ public enum ColorExtractor {
         let w = 48
         let h = 48
         var rgba = [UInt8](repeating: 0, count: w * h * 4)
-        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
-              let ctx = CGContext(
-                data: &rgba,
-                width: w,
-                height: h,
-                bitsPerComponent: 8,
-                bytesPerRow: w * 4,
-                space: colorSpace,
-                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
-              ) else {
+        guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB) else {
             return .fallback
         }
 
-        if let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) {
-            ctx.interpolationQuality = .low
-            ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
-        } else {
-            let nsCtx = NSGraphicsContext(cgContext: ctx, flipped: false)
-            NSGraphicsContext.saveGraphicsState()
-            NSGraphicsContext.current = nsCtx
-            image.draw(in: NSRect(x: 0, y: 0, width: w, height: h), from: .zero, operation: .copy, fraction: 1.0)
-            NSGraphicsContext.restoreGraphicsState()
+        let res: CFfiWaveformTheme? = rgba.withUnsafeMutableBytes { rawBuf in
+            guard let base = rawBuf.baseAddress,
+                  let ctx = CGContext(
+                    data: base,
+                    width: w,
+                    height: h,
+                    bitsPerComponent: 8,
+                    bytesPerRow: w * 4,
+                    space: colorSpace,
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+                  ) else {
+                return nil
+            }
+            if let cg = image.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                ctx.interpolationQuality = .low
+                ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+            } else {
+                let nsCtx = NSGraphicsContext(cgContext: ctx, flipped: false)
+                NSGraphicsContext.saveGraphicsState()
+                NSGraphicsContext.current = nsCtx
+                image.draw(in: NSRect(x: 0, y: 0, width: w, height: h), from: .zero, operation: .copy, fraction: 1.0)
+                NSGraphicsContext.restoreGraphicsState()
+            }
+            return lyrics_core_extract_waveform_theme_rgba(base.assumingMemoryBound(to: UInt8.self), w, h)
         }
-
-        let res = rgba.withUnsafeBufferPointer { buf in
-            lyrics_core_extract_waveform_theme_rgba(buf.baseAddress, w, h)
-        }
+        guard let res else { return .fallback }
 
         func toNS(_ c: CFfiRgbaColor) -> NSColor {
             NSColor(calibratedRed: CGFloat(c.r), green: CGFloat(c.g), blue: CGFloat(c.b), alpha: CGFloat(c.a))
@@ -391,7 +396,7 @@ private func onRustUpdateChecked(_ ctx: UInt, _ outcomePtr: UnsafeMutablePointer
 private func onRustDownloadProgress(_ ctx: UInt, _ progress: Double) {
     DispatchQueue.main.async {
         MainActor.assumeIsolated {
-            LyricsCoreEngine.shared.handleDownloadProgress(progress)
+            LyricsCoreEngine.shared.handleDownloadProgress(progress, transferID: ctx)
         }
     }
 }
@@ -404,7 +409,7 @@ private func onRustDownloadComplete(_ ctx: UInt, _ success: Bool, _ errPtr: Unsa
     }
     DispatchQueue.main.async {
         MainActor.assumeIsolated {
-            LyricsCoreEngine.shared.handleDownloadComplete(success: success, error: errStr)
+            LyricsCoreEngine.shared.handleDownloadComplete(success: success, error: errStr, transferID: ctx)
         }
     }
 }
@@ -444,7 +449,7 @@ public final class LyricsCoreEngine {
     }
 
     public var currentVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.2.0"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.0.0"
     }
     public var currentBuild: Int {
         Int(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "0") ?? 0
@@ -465,7 +470,8 @@ public final class LyricsCoreEngine {
     private var inFlightArtworkKey: String?
     private let retryIntervals: [UInt64] = [300_000_000, 800_000_000, 1_500_000_000]
     private var isManualUpdateCheck = false
-    private let targetDmgPath = "/tmp/LyricsMenuBarUpdate.dmg"
+    private var downloadTransferID: UInt = 0
+    private var activeDmgPath: String = ""
 
     // Preallocated scratch buffer for 60 FPS zero-allocation bar ticking
     private var waveformFloatScratch: [Float] = Array(repeating: 2.5, count: 128)
@@ -557,6 +563,9 @@ public final class LyricsCoreEngine {
     public func syncLyricsToLine(_ line: LyricLineModel) {
         guard line.time > 0 || line.endTime > 0 else { return }
         if activeClockMode == .approximate {
+            if abs(lyricsOffset) >= 0.001 {
+                setLyricsOffset(0.0)
+            }
             reanchorLocal(to: line.time)
         } else {
             let playerNow = currentTime()
@@ -967,6 +976,12 @@ public final class LyricsCoreEngine {
     // MARK: - Remote Config & OTA Updater via Rust
 
     public func checkForUpdates(manual: Bool) {
+        switch updateState {
+        case .downloading, .installing:
+            return
+        default:
+            break
+        }
         self.isManualUpdateCheck = manual
         self.updateState = .checking
         NotificationCenter.default.post(name: Self.updateStateDidChangeNotification, object: self)
@@ -981,14 +996,16 @@ public final class LyricsCoreEngine {
         }
     }
 
-    fileprivate func handleDownloadProgress(_ progress: Double) {
+    fileprivate func handleDownloadProgress(_ progress: Double, transferID: UInt) {
+        guard transferID == downloadTransferID else { return }
         if case .downloading = updateState {
             updateState = .downloading(progress: progress)
             NotificationCenter.default.post(name: Self.updateStateDidChangeNotification, object: self)
         }
     }
 
-    fileprivate func handleDownloadComplete(success: Bool, error errStr: String) {
+    fileprivate func handleDownloadComplete(success: Bool, error errStr: String, transferID: UInt) {
+        guard transferID == downloadTransferID else { return }
         if success {
             installDownloadedUpdate()
         } else if errStr == "Cancelled" {
@@ -1003,7 +1020,7 @@ public final class LyricsCoreEngine {
     fileprivate func handleUpdateCheckJSON(_ json: String) {
         guard let data = json.data(using: .utf8),
               let outcome = try? JSONDecoder().decode(RustUpdateCheckOutcome.self, from: data) else {
-            self.updateState = .upToDate
+            self.updateState = .idle
             NotificationCenter.default.post(name: Self.updateStateDidChangeNotification, object: self)
             return
         }
@@ -1027,6 +1044,16 @@ public final class LyricsCoreEngine {
             return
         }
 
+        if let errMsg = outcome.error, !errMsg.isEmpty {
+            self.updateState = .idle
+            NotificationCenter.default.post(name: Self.updateStateDidChangeNotification, object: self)
+            if isManualUpdateCheck {
+                isManualUpdateCheck = false
+                showUpdateErrorAlert(errMsg)
+            }
+            return
+        }
+
         self.updateState = .upToDate
         NotificationCenter.default.post(name: Self.updateStateDidChangeNotification, object: self)
         if isManualUpdateCheck {
@@ -1037,16 +1064,21 @@ public final class LyricsCoreEngine {
 
     public func startDownloadAndInstall() {
         guard case .updateAvailable(_, _, let dlUrl) = updateState else { return }
+        downloadTransferID &+= 1
+        let tid = downloadTransferID
+        let destURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent("LyricsMenuBarUpdate-\(UUID().uuidString).dmg")
+        self.activeDmgPath = destURL.path
         self.updateState = .downloading(progress: 0.0)
         NotificationCenter.default.post(name: Self.updateStateDidChangeNotification, object: self)
 
         dlUrl.withCString { urlPtr in
-            targetDmgPath.withCString { destPtr in
+            destURL.path.withCString { destPtr in
                 lyrics_core_download_dmg_async(
                     coreHandle,
                     urlPtr,
                     destPtr,
-                    0,
+                    tid,
                     onRustDownloadProgress,
                     onRustDownloadComplete
                 )
@@ -1067,6 +1099,7 @@ public final class LyricsCoreEngine {
     }
 
     public func cancelUpdateDownload() {
+        downloadTransferID &+= 1
         lyrics_core_cancel_download(coreHandle)
         self.updateState = .idle
         self.showUpdateModal = false
@@ -1081,46 +1114,68 @@ public final class LyricsCoreEngine {
         let targetAppPath = currentAppPath.hasPrefix("/Applications")
             ? currentAppPath
             : "/Applications/Lyrics Menu Bar.app"
-        let dmgPath = self.targetDmgPath
+        let dmgPath = self.activeDmgPath
         let pid = ProcessInfo.processInfo.processIdentifier
 
         Task.detached(priority: .userInitiated) {
-            let tmpDir = NSTemporaryDirectory() + "LyricsMenuBarUpdate-\(UUID().uuidString)"
+            let tmpDir = FileManager.default.temporaryDirectory
+                .appendingPathComponent("LyricsMenuBarUpdate-\(UUID().uuidString)").path
             let scriptPath = "\(tmpDir)/update.sh"
             let mountPoint = "\(tmpDir)/mount"
 
+            // Zero string interpolation of paths into bash source: all paths passed strictly via positional args "$1".."$5"
             let scriptContent = """
             #!/bin/bash
             set -e
+            PID="$1"
+            DMG_PATH="$2"
+            MOUNT_POINT="$3"
+            TMP_DIR="$4"
+            TARGET_APP="$5"
+
             for _ in $(seq 1 25); do
-                kill -0 \(pid) 2>/dev/null || break
+                kill -0 "$PID" 2>/dev/null || break
                 sleep 0.2
             done
 
-            mkdir -p "\(mountPoint)"
+            STAGING_APP="${TARGET_APP}.staging.$$"
+            BACKUP_APP="${TARGET_APP}.backup.$$"
+            mkdir -p "$MOUNT_POINT"
             cleanup() {
-                hdiutil detach "\(mountPoint)" -force 2>/dev/null || true
-                rm -rf "\(tmpDir)" "\(dmgPath)" 2>/dev/null || true
+                hdiutil detach "$MOUNT_POINT" -force 2>/dev/null || true
+                rm -rf "$TMP_DIR" "$DMG_PATH" "$STAGING_APP" 2>/dev/null || true
             }
             trap cleanup EXIT
 
-            hdiutil attach "\(dmgPath)" -nobrowse -mountpoint "\(mountPoint)" -quiet
-            APP_SRC=$(find "\(mountPoint)" -maxdepth 1 -name "*.app" | head -n 1)
+            hdiutil attach "$DMG_PATH" -nobrowse -mountpoint "$MOUNT_POINT" -quiet
+            APP_SRC=$(find "$MOUNT_POINT" -maxdepth 1 -name "*.app" | head -n 1)
             if [ -z "$APP_SRC" ] || [ ! -d "$APP_SRC" ]; then
+                open -a "$TARGET_APP" 2>/dev/null || true
                 exit 1
             fi
 
             if ! codesign --verify --deep --strict "$APP_SRC" >/dev/null 2>&1; then
+                open -a "$TARGET_APP" 2>/dev/null || true
                 exit 2
             fi
 
-            STAGING_APP="\(targetAppPath).staging.$$"
-            rm -rf "$STAGING_APP"
+            rm -rf "$STAGING_APP" "$BACKUP_APP"
             ditto "$APP_SRC" "$STAGING_APP"
             xattr -cr "$STAGING_APP" 2>/dev/null || true
-            rm -rf "\(targetAppPath)"
-            mv "$STAGING_APP" "\(targetAppPath)"
-            open -a "\(targetAppPath)"
+
+            if [ -d "$TARGET_APP" ]; then
+                mv "$TARGET_APP" "$BACKUP_APP"
+            fi
+            if mv "$STAGING_APP" "$TARGET_APP"; then
+                rm -rf "$BACKUP_APP" 2>/dev/null || true
+                open -a "$TARGET_APP"
+            else
+                if [ -d "$BACKUP_APP" ]; then
+                    mv "$BACKUP_APP" "$TARGET_APP" 2>/dev/null || true
+                fi
+                open -a "$TARGET_APP" 2>/dev/null || true
+                exit 3
+            fi
             """
 
             do {
@@ -1129,8 +1184,11 @@ public final class LyricsCoreEngine {
                 try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: scriptPath)
 
                 let launcher = Process()
-                launcher.executableURL = URL(fileURLWithPath: "/bin/bash")
-                launcher.arguments = ["-c", "nohup \"\(scriptPath)\" >/dev/null 2>&1 &"]
+                launcher.executableURL = URL(fileURLWithPath: "/usr/bin/nohup")
+                launcher.arguments = ["/bin/bash", scriptPath, String(pid), dmgPath, mountPoint, tmpDir, targetAppPath]
+                launcher.standardInput = FileHandle.nullDevice
+                launcher.standardOutput = FileHandle.nullDevice
+                launcher.standardError = FileHandle.nullDevice
                 try launcher.run()
 
                 await MainActor.run {
@@ -1145,6 +1203,18 @@ public final class LyricsCoreEngine {
                 }
             }
         }
+    }
+
+    private func showUpdateErrorAlert(_ message: String) {
+        SettingsMenuController.beginModalPresentation()
+        defer { SettingsMenuController.endModalPresentation() }
+        let alert = NSAlert()
+        alert.messageText = "Update Check Failed"
+        alert.informativeText = message
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "OK")
+        NSApp.activate(ignoringOtherApps: true)
+        alert.runModal()
     }
 
     private func showUpToDateAlert() {

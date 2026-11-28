@@ -55,7 +55,7 @@ extern "C" {
         number: *const c_void,
         the_type: libc::c_long,
         value_ptr: *mut c_void,
-    ) -> bool;
+    ) -> u8;
     fn CFRelease(cf: *const c_void);
 }
 
@@ -133,8 +133,8 @@ impl OnsetDetector {
         if intensity <= 0 || !deep_bass.is_finite() || !std_bass.is_finite() {
             return None;
         }
-        self.bass_peak = (self.bass_peak * 0.95).max(deep_bass.max(std_bass));
-        let noise_floor = self.bass_peak * 0.20;
+        self.bass_peak = (self.bass_peak * 0.95).max(deep_bass.max(std_bass)).max(0.005);
+        let noise_floor = (self.bass_peak * 0.20).max(0.001);
 
         let deep_ratio = deep_bass / self.prev_deep.max(0.00001);
         let std_ratio = std_bass / self.prev_std.max(0.00001);
@@ -238,14 +238,15 @@ impl HapticEngine {
                     match cmd {
                         WorkerCmd::Shutdown => break,
                         WorkerCmd::TestType(t) => {
+                            let resolved = resolve_actuator_type(t, true);
                             if let Some(ref handle) = mt {
                                 unsafe {
-                                    let _ = (handle.actuate_fn)(handle.actuator, t, 0, 1.0, 0.0);
+                                    let _ = (handle.actuate_fn)(handle.actuator, resolved, 0, 1.0, 0.0);
                                 }
                             } else {
-                                let cb = *fallback_clone.lock().unwrap_or_else(|e| e.into_inner());
-                                if let Some(fb) = cb {
-                                    (fb.func)(fb.ctx as *mut c_void, 0.0, t == 6, 3);
+                                let guard = fallback_clone.lock().unwrap_or_else(|e| e.into_inner());
+                                if let Some(fb) = *guard {
+                                    (fb.func)(fb.ctx as *mut c_void, 0.0, resolved == 6, 3);
                                 }
                             }
                         }
@@ -290,12 +291,12 @@ impl HapticEngine {
                                         is_deep,
                                         msg.intensity,
                                     );
-                                } else if delta < 0.15 {
+                                } else if delta < 0.50 {
                                     if mt.is_none() {
-                                        let cb = *fallback_clone
+                                        let guard = fallback_clone
                                             .lock()
                                             .unwrap_or_else(|e| e.into_inner());
-                                        if let Some(fb) = cb {
+                                        if let Some(fb) = *guard {
                                             (fb.func)(
                                                 fb.ctx as *mut c_void,
                                                 delta,
@@ -305,13 +306,23 @@ impl HapticEngine {
                                             continue;
                                         }
                                     }
-                                    // Interruptible wait via Condvar so Drop wakes immediately
+                                    // Interruptible wait via Condvar looping until deadline or shutdown
                                     let (lock, cvar) = &*wake_clone;
-                                    let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                                    let _ = cvar.wait_timeout(
-                                        guard,
-                                        Duration::from_secs_f64(delta),
-                                    );
+                                    let deadline = std::time::Instant::now() + Duration::from_secs_f64(delta);
+                                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                                    while !*guard && !shutdown_clone.load(Ordering::Acquire) {
+                                        let Some(rem) = deadline.checked_duration_since(std::time::Instant::now()) else {
+                                            break;
+                                        };
+                                        let (g, res) = cvar
+                                            .wait_timeout(guard, rem)
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        guard = g;
+                                        if res.timed_out() {
+                                            break;
+                                        }
+                                    }
+                                    drop(guard);
                                     if shutdown_clone.load(Ordering::Acquire) {
                                         break;
                                     }
@@ -353,8 +364,9 @@ impl HapticEngine {
 
     pub fn set_latency_offset(&self, offset_secs: f64) {
         if offset_secs.is_finite() {
+            let clamped = offset_secs.clamp(-0.5, 0.5);
             self.latency_offset_bits
-                .store(offset_secs.to_bits(), Ordering::Release);
+                .store(clamped.to_bits(), Ordering::Release);
         }
     }
 
@@ -450,8 +462,8 @@ fn fire_actuator(
             let _ = (handle.actuate_fn)(handle.actuator, t, 0, amp, 0.0);
         }
     } else {
-        let cb = *fallback.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(fb) = cb {
+        let guard = fallback.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(fb) = *guard {
             (fb.func)(fb.ctx as *mut c_void, 0.0, is_deep, intensity);
         }
     }
@@ -501,7 +513,7 @@ unsafe fn find_multitouch_id() -> Option<u64> {
                             val_ref,
                             K_CF_NUMBER_SINT64_TYPE,
                             (&mut out as *mut i64).cast::<c_void>(),
-                        );
+                        ) != 0;
                     CFRelease(val_ref);
                     if ok && out != 0 {
                         IOObjectRelease(device);

@@ -76,8 +76,8 @@ fn hsb_to_rgb(h: f32, s: f32, v: f32) -> (f32, f32, f32) {
         return (v, v, v);
     }
     let h6 = (h.rem_euclid(1.0)) * 6.0;
-    let sector = h6.floor() as i32;
-    let f = h6 - (sector as f32);
+    let sector = (h6.floor() as i32).rem_euclid(6);
+    let f = h6 - h6.floor();
     let p = v * (1.0 - s);
     let q = v * (1.0 - s * f);
     let t = v * (1.0 - s * (1.0 - f));
@@ -108,9 +108,10 @@ pub fn extract_waveform_theme_rgba(rgba: &[u8], width: usize, height: usize) -> 
         if a < 0.05 {
             continue;
         }
-        let r = (px[0] as f32) / 255.0;
-        let g = (px[1] as f32) / 255.0;
-        let b = (px[2] as f32) / 255.0;
+        let inv_a = if a < 0.999 { 1.0 / a } else { 1.0 };
+        let r = ((px[0] as f32) / 255.0 * inv_a).clamp(0.0, 1.0);
+        let g = ((px[1] as f32) / 255.0 * inv_a).clamp(0.0, 1.0);
+        let b = ((px[2] as f32) / 255.0 * inv_a).clamp(0.0, 1.0);
         let (h, s, v) = rgb_to_hsb(r, g, b);
 
         // Discard near-black, washed-out grays, and near-white

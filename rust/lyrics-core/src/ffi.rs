@@ -232,11 +232,11 @@ pub extern "C" fn lyrics_core_audio_process_pcm(
             return;
         };
         const MAX_FLOATS: usize = 1024 * 1024;
-        if left.is_null() || frame_or_float_len == 0 || frame_or_float_len > MAX_FLOATS {
+        if left.is_null() || !left.is_aligned() || frame_or_float_len == 0 || frame_or_float_len > MAX_FLOATS {
             return;
         }
         let left_slice = unsafe { slice::from_raw_parts(left, frame_or_float_len) };
-        let right_slice = if right.is_null() {
+        let right_slice = if right.is_null() || !right.is_aligned() {
             None
         } else {
             Some(unsafe { slice::from_raw_parts(right, frame_or_float_len) })
@@ -269,7 +269,7 @@ pub extern "C" fn lyrics_core_audio_tick_bars(
         let Some(audio) = (unsafe { handle.as_ref() }) else {
             return 0;
         };
-        if out_heights.is_null() || out_capacity == 0 {
+        if out_heights.is_null() || !out_heights.is_aligned() || out_capacity == 0 {
             return 0;
         }
         let buf = unsafe { slice::from_raw_parts_mut(out_heights, out_capacity.min(MAX_BANDS)) };

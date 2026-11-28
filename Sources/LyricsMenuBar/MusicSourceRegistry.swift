@@ -110,11 +110,22 @@ public enum WebMusicDomainParser {
     ]
 
     public static func serviceName(forURL urlString: String) -> String? {
-        let lower = urlString.lowercased()
-        for entry in supportedHostFragments {
-            if lower.contains(entry.fragment) {
-                return entry.serviceName
-            }
+        guard let comps = URLComponents(string: urlString),
+              let host = comps.host?.lowercased() else {
+            return nil
+        }
+        let path = comps.path.lowercased()
+        if host.contains("music.youtube.com") { return "YouTube Music" }
+        if host.contains("open.spotify.com") { return "Spotify Web" }
+        if host.contains("music.apple.com") { return "Apple Music Web" }
+        if host.contains("soundcloud.com") { return "SoundCloud" }
+        if host.contains("listen.tidal.com") { return "TIDAL Web" }
+        if host.contains("deezer.com") { return "Deezer" }
+        if host.contains("play.qobuz.com") { return "Qobuz" }
+        if host.contains("music.amazon.") { return "Amazon Music" }
+        if host.contains("bandcamp.com") { return "Bandcamp" }
+        if host.contains("youtube.com") && (path.hasPrefix("/watch") || path.hasPrefix("/shorts/") || path.hasPrefix("/live/")) {
+            return "YouTube"
         }
         return nil
     }
@@ -157,8 +168,20 @@ public enum WebMusicDomainParser {
             return nil
         }
 
-        // Remove known trailing service suffixes
+        // Remove browser window suffixes FIRST (e.g. Firefox / Zen Browser append " — Mozilla Firefox" to every tab)
         var body = cleaned
+        let browserSuffixes = [
+            " — Mozilla Firefox", " - Mozilla Firefox",
+            " — Firefox Developer Edition", " - Firefox Developer Edition",
+            " — Zen Browser", " - Zen Browser"
+        ]
+        for bSuffix in browserSuffixes {
+            if body.lowercased().hasSuffix(bSuffix.lowercased()) {
+                body = String(body.dropLast(bSuffix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+
+        // Remove known trailing service suffixes
         let suffixes = [
             " - YouTube Music", " – YouTube Music", " — YouTube Music",
             " - YouTube", " – YouTube", " — YouTube",
@@ -261,6 +284,7 @@ public enum WebMusicDomainParser {
 
         // Single-title fallback for explicit playback URLs (e.g. YouTube Auto-Generated Art Track "Over - YouTube" -> body "Over")
         if extractYouTubeVideoID(from: urlString) != nil
+            || lowerURL.contains("music.youtube.com")
             || lowerURL.contains("open.spotify.com/track")
             || lowerURL.contains("music.apple.com/")
             || lowerURL.contains("listen.tidal.com/")
@@ -274,26 +298,38 @@ public enum WebMusicDomainParser {
         return nil
     }
 
+    /// True if a raw browser window title clearly carries a known music streaming service marker (prevents Firefox non-music hijack).
+    public static func hasKnownMusicServiceMarker(_ rawTitle: String) -> Bool {
+        let lower = rawTitle.lowercased()
+        let markers = [
+            "youtube music", " - youtube", " – youtube", " — youtube",
+            "| spotify", " - spotify", "apple music", "soundcloud",
+            " - tidal", "| tidal", " - deezer", "| deezer", "qobuz",
+            "amazon music", "bandcamp"
+        ]
+        return markers.contains { lower.contains($0) }
+    }
+
     private static func stripNoisePrefixes(_ raw: String) -> String {
         var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        // Strip leading audio indicator glyphs or notification counters e.g. "(1) ", "▶ ", "🔊 "
-        let leadingSymbols = ["▶ ", "► ", "⏸ ", "🔊 ", "🔈 ", "♫ ", "♪ ", "🎵 "]
-        for sym in leadingSymbols {
-            if s.hasPrefix(sym) {
-                s = String(s.dropFirst(sym.count)).trimmingCharacters(in: .whitespacesAndNewlines)
-            }
-        }
+        // Strip leading notification counters FIRST e.g. "(1) ▶ Song - Artist"
         if s.hasPrefix("("), let closeIdx = s.firstIndex(of: ")") {
             let inside = s[s.index(after: s.startIndex)..<closeIdx]
             if !inside.isEmpty && inside.allSatisfy({ $0.isNumber }) {
                 s = String(s[s.index(after: closeIdx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
             }
         }
+        // Strip leading audio indicator glyphs e.g. "▶ ", "🔊 "
+        let leadingSymbols = ["▶ ", "► ", "⏸ ", "🔊 ", "🔈 ", "♫ ", "♪ ", "🎵 "]
+        for sym in leadingSymbols {
+            if s.hasPrefix(sym) {
+                s = String(s.dropFirst(sym.count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
         return s
     }
 
-    public static func cleanTrackDecorators(_ raw: String) -> String {
-        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    private static let trackDecoratorRegexes: [NSRegularExpression] = {
         let patterns = [
             "\\s*\\(Official\\s*(Music\\s*)?Video\\)",
             "\\s*\\[Official\\s*(Music\\s*)?Video\\]",
@@ -308,11 +344,14 @@ public enum WebMusicDomainParser {
             "\\s*\\(4K\\)",
             "\\s*\\|\\s*Official.*$"
         ]
-        for pat in patterns {
-            if let regex = try? NSRegularExpression(pattern: pat, options: [.caseInsensitive]) {
-                let range = NSRange(s.startIndex..., in: s)
-                s = regex.stringByReplacingMatches(in: s, options: [], range: range, withTemplate: "")
-            }
+        return patterns.compactMap { try? NSRegularExpression(pattern: $0, options: [.caseInsensitive]) }
+    }()
+
+    public static func cleanTrackDecorators(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        for regex in trackDecoratorRegexes {
+            let range = NSRange(s.startIndex..., in: s)
+            s = regex.stringByReplacingMatches(in: s, options: [], range: range, withTemplate: "")
         }
         return s.trimmingCharacters(in: .whitespacesAndNewlines)
     }

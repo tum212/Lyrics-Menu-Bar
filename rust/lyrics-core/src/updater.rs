@@ -1,9 +1,12 @@
 use std::fs::File;
 use std::io::{Read, Write};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
+
+static DOWNLOAD_PART_COUNTER: AtomicU64 = AtomicU64::new(1);
+const MAX_DMG_BYTES: u64 = 512 * 1024 * 1024;
 
 pub const REMOTE_CONFIG_URL: &str =
     "https://raw.githubusercontent.com/tum212/Lyrics-Menu-Bar/main/remote_config.json";
@@ -45,6 +48,8 @@ pub struct UpdateCheckOutcome {
     pub release_notes: String,
     pub download_url: String,
     pub endpoints: Option<LyricsEndpointsConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -62,15 +67,41 @@ struct GitHubAsset {
 
 fn parse_semver(s: &str) -> (Vec<i64>, Option<String>) {
     let trimmed = s.trim().trim_start_matches(['v', 'V']);
-    let (core, pre) = match trimmed.split_once('-') {
+    let without_build = trimmed.split('+').next().unwrap_or(trimmed);
+    let (core, pre) = match without_build.split_once('-') {
         Some((c, p)) => (c, Some(p.to_string())),
-        None => (trimmed, None),
+        None => (without_build, None),
     };
     let nums: Vec<i64> = core
         .split('.')
         .map(|p| p.parse::<i64>().unwrap_or(0))
         .collect();
     (nums, pre)
+}
+
+fn compare_prerelease(rp: &str, lp: &str) -> std::cmp::Ordering {
+    let r_parts: Vec<&str> = rp.split('.').collect();
+    let l_parts: Vec<&str> = lp.split('.').collect();
+    let len = r_parts.len().max(l_parts.len());
+    for i in 0..len {
+        match (r_parts.get(i), l_parts.get(i)) {
+            (Some(a), Some(b)) => {
+                let ord = match (a.parse::<u64>(), b.parse::<u64>()) {
+                    (Ok(na), Ok(nb)) => na.cmp(&nb),
+                    (Ok(_), Err(_)) => std::cmp::Ordering::Less,
+                    (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
+                    (Err(_), Err(_)) => a.cmp(b),
+                };
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
+            }
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (None, None) => break,
+        }
+    }
+    std::cmp::Ordering::Equal
 }
 
 pub fn is_version_greater(remote: &str, local: &str) -> bool {
@@ -91,7 +122,7 @@ pub fn is_version_greater(remote: &str, local: &str) -> bool {
     match (r_pre, l_pre) {
         (None, Some(_)) => true,
         (Some(_), None) => false,
-        (Some(rp), Some(lp)) => rp > lp,
+        (Some(rp), Some(lp)) => compare_prerelease(&rp, &lp) == std::cmp::Ordering::Greater,
         (None, None) => false,
     }
 }
@@ -104,6 +135,7 @@ pub fn check_updates(current_version: &str, current_build: i32) -> UpdateCheckOu
     let agent = crate::shared_https_agent();
     let ua = format!("LyricsMenuBar/{current_version}");
     let mut endpoints: Option<LyricsEndpointsConfig> = None;
+    let mut any_network_ok = false;
 
     if let Ok(resp) = agent
         .get(REMOTE_CONFIG_URL)
@@ -113,6 +145,7 @@ pub fn check_updates(current_version: &str, current_build: i32) -> UpdateCheckOu
         .call()
     {
         if (200..=299).contains(&resp.status()) {
+            any_network_ok = true;
             if let Ok(cfg) = resp.into_json::<RemoteConfig>() {
                 endpoints = cfg.lyrics_endpoints.clone();
                 if let Some(dl_url) = cfg.download_url.clone().filter(|u| !u.trim().is_empty()) {
@@ -128,6 +161,7 @@ pub fn check_updates(current_version: &str, current_build: i32) -> UpdateCheckOu
                             }),
                             download_url: dl_url,
                             endpoints,
+                            error: None,
                         };
                     }
                 }
@@ -143,6 +177,7 @@ pub fn check_updates(current_version: &str, current_build: i32) -> UpdateCheckOu
         .call()
     {
         if (200..=299).contains(&resp.status()) {
+            any_network_ok = true;
             if let Ok(rel) = resp.into_json::<GitHubRelease>() {
                 let tag = normalized_ver(&rel.tag_name).to_string();
                 if is_version_greater(&tag, current_version) {
@@ -157,6 +192,7 @@ pub fn check_updates(current_version: &str, current_build: i32) -> UpdateCheckOu
                             release_notes: rel.body.unwrap_or_default(),
                             download_url: asset.browser_download_url,
                             endpoints,
+                            error: None,
                         };
                     }
                 }
@@ -170,6 +206,11 @@ pub fn check_updates(current_version: &str, current_build: i32) -> UpdateCheckOu
         release_notes: String::new(),
         download_url: String::new(),
         endpoints,
+        error: if any_network_ok {
+            None
+        } else {
+            Some("Could not reach GitHub update server. Please check your internet connection.".to_string())
+        },
     }
 }
 
@@ -179,10 +220,13 @@ pub fn download_dmg_streaming<F: FnMut(f64)>(
     cancel_flag: &AtomicBool,
     mut on_progress: F,
 ) -> Result<(), String> {
+    if !url.trim().starts_with("https://") {
+        return Err("Update URL must use HTTPS".to_string());
+    }
     let resp = crate::shared_https_agent()
         .get(url)
         .timeout(Duration::from_secs(120))
-        .set("User-Agent", "LyricsMenuBar/2.0")
+        .set("User-Agent", "LyricsMenuBar/3.0")
         .call()
         .map_err(|e| format!("Network request failed: {e}"))?;
 
@@ -194,8 +238,12 @@ pub fn download_dmg_streaming<F: FnMut(f64)>(
         .header("Content-Length")
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(0);
+    if total_bytes > MAX_DMG_BYTES {
+        return Err("Update file exceeds maximum allowed size".to_string());
+    }
 
-    let part_path = format!("{dest_path}.part");
+    let part_id = DOWNLOAD_PART_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let part_path = format!("{dest_path}.{part_id}.part");
     let _ = std::fs::remove_file(&part_path);
 
     let result: Result<(), String> = (|| {
@@ -217,9 +265,12 @@ pub fn download_dmg_streaming<F: FnMut(f64)>(
             if n == 0 {
                 break;
             }
+            written = written.saturating_add(n as u64);
+            if written > MAX_DMG_BYTES {
+                return Err("Download exceeded maximum allowed size".to_string());
+            }
             file.write_all(&buf[..n])
                 .map_err(|e| format!("Disk write failed: {e}"))?;
-            written += n as u64;
             if total_bytes > 0 {
                 let pct = (written as f64 / total_bytes as f64).clamp(0.0, 1.0);
                 if (pct - last_pct) >= 0.01 || last_emit.elapsed() >= Duration::from_millis(50) {

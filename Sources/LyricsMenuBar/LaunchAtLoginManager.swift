@@ -6,8 +6,7 @@ public enum LaunchAtLoginManager {
     public static var isEnabled: Bool {
         get {
             if #available(macOS 13.0, *) {
-                let status = SMAppService.mainApp.status
-                return status == .enabled || status == .requiresApproval
+                return SMAppService.mainApp.status == .enabled
             }
             return UserDefaults.standard.bool(forKey: AppSettingKey.launchAtLogin)
         }

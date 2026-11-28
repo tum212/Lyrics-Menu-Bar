@@ -227,7 +227,7 @@ impl AudioDspEngine {
         let hz_per_bin = sample_rate / (FFT_SIZE as f32);
         let current_bands = self.band_count.load(Ordering::Acquire).clamp(1, MAX_BANDS);
 
-        let mut frame_max: f32 = 0.000001;
+        let mut frame_max: f32 = 0.0;
         for i in 0..current_bands {
             let ratio = if current_bands == 1 {
                 0.35
@@ -309,15 +309,15 @@ impl AudioDspEngine {
                 prev_gain * 0.98 + val * 0.02
             };
             let ref_gain = st.band_gains[i].max(0.00001);
-            let mut scaled = (val / ref_gain).clamp(0.01, 1.0);
-            if frame_max < 0.0000002 {
-                scaled = 0.01;
-            }
-            scaled = scaled.sqrt();
+            let scaled = if frame_max < 1e-5 {
+                0.0
+            } else {
+                (val / ref_gain).clamp(0.0, 1.0).sqrt()
+            };
             let cur = if st.spectrum_buf[i].is_finite() {
                 st.spectrum_buf[i]
             } else {
-                0.01
+                0.0
             };
             let next = if scaled > cur {
                 cur * 0.3 + scaled * 0.7

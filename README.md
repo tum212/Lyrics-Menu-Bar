@@ -5,15 +5,15 @@
 </p>
 
 <p align="center">
-  <strong>v2.2.0 — Native macOS 26 Liquid Glass + Concentric macOS 13–15 Control Center UI, Rust Core Engine, Pure AppKit 60 FPS, Bi-Directional Browser Seek &amp; Force Touch Haptics for macOS 13.0+.</strong>
+  <strong>v3.0.0 — Crystal-Clear Control Center Liquid Glass (macOS 26+), Real-Time System Dark/Light Mode, Concentric macOS 13–15 Control Center UI, Rust Core Engine, Pure AppKit 60 FPS &amp; Bi-Directional Browser Seek for macOS 13.0+.</strong>
 </p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/Platform-macOS%2013.0%2B-blue?style=flat-square&logo=apple" alt="Platform">
   <img src="https://img.shields.io/badge/Core-Rust%20Staticlib-DEA584?style=flat-square&logo=rust" alt="Rust">
   <img src="https://img.shields.io/badge/UI-Pure%20AppKit%20%2F%20Liquid%20Glass-orange?style=flat-square&logo=swift" alt="AppKit">
-  <img src="https://img.shields.io/badge/SwiftUI-0%25-brightgreen?style=flat-square" alt="Zero SwiftUI">
-  <img src="https://img.shields.io/badge/Release-v2.2.0-emerald?style=flat-square" alt="Version">
+  <img src="https://img.shields.io/badge/SwiftUI-0%25-brightgreen?style=flat-square&logo=swift" alt="Zero SwiftUI">
+  <img src="https://img.shields.io/badge/Release-v3.0.0-emerald?style=flat-square" alt="Version">
   <img src="https://img.shields.io/badge/Architecture-Apple%20Silicon%20%2F%20Intel-purple?style=flat-square" alt="Arch">
   <img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="License">
 </p>
@@ -25,7 +25,7 @@
 ---
 
 ## Table of Contents
-- [What's New in v2.0.0](#whats-new-in-v200)
+- [What's New in v3.0.0](#whats-new-in-v300)
 - [Universal Multi-App & Web Streaming Support](#universal-multi-app--web-streaming-support)
 - [Why Rust + Pure AppKit? (Performance & Architecture)](#why-rust--pure-appkit-performance--architecture)
 - [Core Features](#core-features)
@@ -37,13 +37,14 @@
 
 ---
 
-## What's New in v2.1.0
+## What's New in v3.0.0
 
+- **Crystal-Clear Control Center Liquid Glass (macOS 26+)**: Pure untinted `NSGlassEffectView` (`.clear` default) with zero murky grey dye, zero double border, and zero rectangular shadow box — matching macOS 26 Tahoe Control Center optics seamlessly.
+- **Real-Time System Dark & Light Mode**: Live appearance switching across the entire HUD, lyric ink/glow, scrubber, controls, menus, and modals — zero app restart required.
+- **Concentric OS-Symmetric Control Center Corners (macOS 13–15)**: 9-slice rounded vibrancy mask (`18pt` outer shell, `10pt` album art, `12pt` modal cards) with zero corner shadow bleed, plus automatic 60 FPS Lightweight Mode on Intel MacBook 12" (2017).
+- **4-Agent Full-System QA Hardening**: 35+ deep reliability fixes across Rust Core (lyrics TOCTOU race, LRC `[offset]` sign, Thai/CJK eLRC spacing, YouTube word-boundary gating, Haptics safety & Bluetooth A2DP latency), Browser Sync/Seek (Arc tabs, Spotify Web remaining-duration & Canvas protection, Safari WebKit.GPU audio detection), OTA updater atomic rollback, and Thai keyboard layout shortcuts.
 - **Bi-Directional Browser Seek & Full Sync**: Full timeline scrubbing, click-to-seek on any lyric line, Play/Pause, Next, Previous, `playbackRate` (`0.5x`–`2x`) tracking, and YouTube Ad detection across **Safari, Chrome, Brave, Arc, Edge, Vivaldi, Opera** (YouTube, YouTube Music, Spotify Web, Apple Music Web, SoundCloud, TIDAL Web, Deezer) and **YTMDesktop (`:9863`)**, protected by a `1.5s` Rust Seek-Hold Grace Window.
-- **Interactive Timeline Scrubber & Guided 10-Second Setup**: 60 FPS pure AppKit scrubber with hover thumb, elapsed / `−remaining` toggle, active source app badge, honest sync indicators (`Enable Sync` pill when browser JS-from-Apple-Events is off), and an in-HUD guided setup card with live `Re-check`.
-- **Per-Track Lyrics Offset & 1-Click "Sync Lyrics to This Line"**: Right-click any lyric line to snap lyrics immediately to your current playback position (perfect for YouTube music videos with long intros) or nudge ±0.5s with `[` / `]` / `\` — persisted per track in a 500-entry LRU store.
-- **Duration-Scored Matching & Non-Music YouTube Gating**: LRCLIB queries now pass track duration and rank candidates by duration delta & version-tag parity, while non-music YouTube videos (reviews, podcasts, vlogs) are cleanly skipped instead of fetching false lyrics.
-- **Power-User HUD Workflow**: **Pin HUD Always on Top** (draggable), full HUD keyboard shortcuts (`Space`, `←/→`, `[/]/\`, `↑/↓`, `⌘C`, `P`, `⌘,`, `Esc`), Right-Click Lyric Context Menu, and Right-Click Menu Bar Quick Menu.
+- **Power-User HUD Workflow**: **Pin HUD Always on Top** (draggable), per-track Lyrics Sync Offset & 1-click "Sync Lyrics to This Line", full HUD keyboard shortcuts (`Space`, `←/→`, `[/]/\`, `↑/↓`, `⌘C`, `P`, `⌘,`, `Esc`), Right-Click Lyric Context Menu, and Right-Click Menu Bar Quick Menu.
 
 ### Built on the v2.0.0 Rust + Pure AppKit Foundation
 - **Rust Core Engine (`liblyrics_core.a`)**: Zero-alloc 4096-pt `realfft` DSP, Condvar Force Touch beat haptics, LRC/eLRC/TTML/Plain parsers, monotonic playback clock, 12-hue palette extractor, and atomic streaming OTA updater (**zero Rust/Xcode runtime required on user Macs**).
@@ -104,8 +105,8 @@ Built with an **"Apollo 11 / 4KB-to-the-Moon"** engineering standard: respect th
   <img src="docs/images/menubar_lyrics_and_waveform.gif" width="100%" alt="Menu Bar Audio Visualizer and Lyrics">
 </p>
 
-### Floating Dark-Glass HUD
-- Click the menu bar strip to open the floating dark-glass HUD panel (locked to `.darkAqua` so white typography stays crisp in both macOS Dark and Light Mode, across all Spaces and Full-Screen apps).
+### Floating Liquid Glass HUD (Live Dark & Light Mode)
+- Click the menu bar strip to open the floating **Crystal-Clear Control Center Liquid Glass** HUD on macOS 26+ (or concentric **Control Center** vibrancy on macOS 13–15), adapting live to macOS Dark and Light Mode across all Spaces and Full-Screen apps.
 - Virtualized `HUDLyricsView` (18 recycled `CALayer` slots) with critically-damped Apple Music scroll physics, Focus Mode depth, **click-to-seek** on any line, and hover auto-fading `...` / `^` top-right controls.
 - Album art & track info click-through opens the currently active player or browser directly.
 
