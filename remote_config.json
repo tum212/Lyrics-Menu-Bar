@@ -1,10 +1,10 @@
 {
-  "version": "2.1.1",
-  "build": 62,
-  "release_date": "2026-11-28",
-  "release_notes": "Release v2.1.1 (Build 62) — Persistent Auto-Detecting Browser Full-Sync Guide:\n• Browser Full-Sync Setup Card now stays pinned & draggable on screen until you finish enabling it (no longer dismisses when clicking Safari/Chrome).\n• Clear numbered 3-step Safari instructions (starting with Advanced › Show features for web developers → Developer tab → Allow JavaScript from Apple Events).\n• Live 1.8s Auto-Detection: automatically detects when you tick the checkbox, flashes green confirmation, and unlocks exact progress bar & click-to-seek immediately without clicking Re-check.\n• Includes all v2.1.0 features: Bi-directional Browser Seek, 60 FPS Timeline Scrubber, Active Source Badge, Per-Track Lyrics Offset, Pin HUD, Keyboard Shortcuts, and Right-Click Menu Bar Quick Menu.",
-  "download_url": "https://github.com/tum212/Lyrics-Menu-Bar/releases/download/v2.1.1/LyricsMenuBar-2.1.1.dmg",
-  "download_url_lite": "https://github.com/tum212/Lyrics-Menu-Bar/releases/download/v2.1.1/LyricsMenuBar-2.1.1.dmg",
+  "version": "2.2.0",
+  "build": 63,
+  "release_date": "2026-11-29",
+  "release_notes": "Release v2.2.0 (Build 63) — Liquid Glass UI Redesign (macOS 26+) + Concentric Control Center Corners (macOS 13–15):\n• Native macOS 26 Tahoe Liquid Glass: Uses Apple's hardware-accelerated NSGlassEffectView & NSGlassEffectContainerView (batching all floating glass pills & buttons into a single WindowServer GPU pass) paired with lightweight Glasswork-inspired dual-angle specular catchlights, inner thickness bevel, and subtle album-adaptive tinting.\n• Liquid Glass Presets (macOS 26+): Switch live between Liquid Glass (Regular) and Clear Glass (Glasswork) under Settings › Appearance & Performance while keeping 4.5:1+ lyric legibility.\n• OS-Symmetric Concentric Corners for macOS 13–15: Automatically adopts macOS 13–15 Control Center geometry (18pt outer shell, 10pt concentric album cover, 12pt modal cards) on Ventura/Sonoma/Sequoia — and 26pt Tahoe squircles on macOS 26+.\n• Zero Performance Regression: 0% SwiftUI, zero continuous WebGL/Metal shader loops, single-pass Ultra-Light Mode on Intel MacBook 12\" (2017), and 0 Hz idle sleep.",
+  "download_url": "https://github.com/tum212/Lyrics-Menu-Bar/releases/download/v2.2.0/LyricsMenuBar-2.2.0.dmg",
+  "download_url_lite": "https://github.com/tum212/Lyrics-Menu-Bar/releases/download/v2.2.0/LyricsMenuBar-2.2.0.dmg",
   "mandatory": false,
   "lyrics_endpoints": {
     "lrclib_search": "https://lrclib.net/api/search",

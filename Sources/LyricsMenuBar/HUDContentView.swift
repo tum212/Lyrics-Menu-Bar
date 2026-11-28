@@ -175,9 +175,10 @@ private final class TactileCircleButton: NSView {
     private func updateAppearance() {
         CATransaction.begin()
         CATransaction.setAnimationDuration(0.14)
-        bgLayer.backgroundColor = NSColor.white.withAlphaComponent(isHovered ? 0.15 : 0.0).cgColor
-        bgLayer.borderColor = NSColor.white.withAlphaComponent(isHovered ? 0.20 : 0.0).cgColor
-        iconLayer.opacity = isHovered ? 1.0 : 0.88
+        bgLayer.backgroundColor = NSColor.white.withAlphaComponent(isHovered ? 0.14 : 0.0).cgColor
+        bgLayer.borderColor = NSColor.white.withAlphaComponent(isHovered ? 0.28 : 0.0).cgColor
+        bgLayer.borderWidth = isHovered ? 0.75 : 0.5
+        iconLayer.opacity = isHovered ? 1.0 : 0.90
         CATransaction.commit()
     }
 
@@ -209,12 +210,12 @@ private final class TactileCircleButton: NSView {
 
 @MainActor
 private final class GlassIconCircleButton: NSView {
-    private let bg = NSVisualEffectView()
+    private let glassSurface: AdaptiveGlassSurfaceView
     private let iconOverlayView = NSView()
     private let iconLayer = CALayer()
     private let badgeLayer = CALayer()
     private var symbolName: String
-    private var tintColor: NSColor = NSColor.white.withAlphaComponent(0.92)
+    private var tintColor: NSColor = NSColor.white.withAlphaComponent(0.94)
     private let pointSize: CGFloat
     private let weight: NSFont.Weight
     private var backingScale: CGFloat = 2.0
@@ -228,26 +229,24 @@ private final class GlassIconCircleButton: NSView {
         self.symbolName = symbolName
         self.pointSize = pointSize
         self.weight = weight
+        self.glassSurface = AdaptiveGlassSurfaceView(
+            frame: NSRect(origin: .zero, size: frame.size),
+            cornerRadius: frame.width / 2.0,
+            darkTintAlpha: 0.24,
+            usesClearGlass: true
+        )
         super.init(frame: frame)
         wantsLayer = true
         layer?.masksToBounds = false
 
-        bg.frame = bounds
-        bg.material = .hudWindow
-        bg.blendingMode = .withinWindow
-        bg.state = .active
-        bg.wantsLayer = true
-        bg.layer?.cornerRadius = bounds.width / 2.0
-        bg.layer?.masksToBounds = true
-        bg.layer?.borderWidth = 0.5
-        bg.layer?.borderColor = NSColor.white.withAlphaComponent(0.22).cgColor
-        addSubview(bg)
+        glassSurface.autoresizingMask = [.width, .height]
+        addSubview(glassSurface)
 
         iconOverlayView.frame = bounds
         iconOverlayView.wantsLayer = true
         iconOverlayView.layer?.backgroundColor = NSColor.clear.cgColor
         iconOverlayView.layer?.masksToBounds = false
-        addSubview(iconOverlayView)
+        glassSurface.containerView.addSubview(iconOverlayView)
 
         iconLayer.frame = bounds
         iconLayer.contentsGravity = .resizeAspect
@@ -261,12 +260,18 @@ private final class GlassIconCircleButton: NSView {
         iconOverlayView.layer?.addSublayer(badgeLayer)
     }
 
+    func refreshMaterial() {
+        glassSurface.rebuildMaterialSurface()
+        iconOverlayView.removeFromSuperview()
+        glassSurface.containerView.addSubview(iconOverlayView)
+    }
+
     func setSymbol(_ name: String, tint: NSColor? = nil, activeBorder: Bool = false) {
         self.symbolName = name
         if let tint { self.tintColor = tint }
-        bg.layer?.borderColor = activeBorder
-            ? NSColor(calibratedRed: 0.35, green: 0.78, blue: 1.0, alpha: 0.75).cgColor
-            : NSColor.white.withAlphaComponent(0.22).cgColor
+        glassSurface.setAccentBorder(
+            activeBorder ? NSColor(calibratedRed: 0.35, green: 0.78, blue: 1.0, alpha: 0.80) : nil
+        )
         updateSymbolTexture()
     }
 
@@ -724,11 +729,13 @@ private final class HUDBrowserSyncOverlay: NSView {
     private func setup() {
         wantsLayer = true
         layer?.backgroundColor = NSColor.black.withAlphaComponent(0.45).cgColor
-        layer?.cornerRadius = 26
+        layer?.cornerRadius = HUDDesignTokens.panelCornerRadius
         layer?.cornerCurve = .continuous
 
         let cardW: CGFloat = 448
         let cardH: CGFloat = 214
+        let cardR = HUDDesignTokens.modalCardCornerRadius
+        let innerR = HUDDesignTokens.modalInnerBoxCornerRadius
         let cardFrame = NSRect(x: (bounds.width - cardW) / 2.0, y: (bounds.height - cardH) / 2.0, width: cardW, height: cardH)
 
         cardEffect.frame = cardFrame
@@ -736,16 +743,16 @@ private final class HUDBrowserSyncOverlay: NSView {
         cardEffect.blendingMode = .withinWindow
         cardEffect.state = .active
         cardEffect.wantsLayer = true
-        cardEffect.layer?.cornerRadius = 16
+        cardEffect.layer?.cornerRadius = cardR
         cardEffect.layer?.cornerCurve = .continuous
         cardEffect.layer?.masksToBounds = true
 
         cardTintLayer.frame = cardEffect.bounds
-        cardTintLayer.backgroundColor = NSColor(white: 0.09, alpha: 0.88).cgColor
+        cardTintLayer.backgroundColor = HUDDesignTokens.smokyGlassTint(alpha: 0.86).cgColor
         cardEffect.layer?.addSublayer(cardTintLayer)
 
         cardBorderLayer.frame = cardEffect.bounds
-        cardBorderLayer.path = CGPath(roundedRect: cardEffect.bounds.insetBy(dx: 0.5, dy: 0.5), cornerWidth: 15.5, cornerHeight: 15.5, transform: nil)
+        cardBorderLayer.path = CGPath(roundedRect: cardEffect.bounds.insetBy(dx: 0.5, dy: 0.5), cornerWidth: max(0, cardR - 0.5), cornerHeight: max(0, cardR - 0.5), transform: nil)
         cardBorderLayer.fillColor = NSColor.clear.cgColor
         cardBorderLayer.strokeColor = NSColor.white.withAlphaComponent(0.28).cgColor
         cardBorderLayer.lineWidth = 0.75
@@ -774,7 +781,8 @@ private final class HUDBrowserSyncOverlay: NSView {
         let box = NSView(frame: NSRect(x: 16, y: 58, width: cardW - 32, height: 98))
         box.wantsLayer = true
         box.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.32).cgColor
-        box.layer?.cornerRadius = 10
+        box.layer?.cornerRadius = innerR
+        box.layer?.cornerCurve = .continuous
         box.layer?.borderWidth = 0.5
         box.layer?.borderColor = NSColor.white.withAlphaComponent(0.14).cgColor
 
@@ -954,11 +962,13 @@ private final class HUDUpdateModalOverlay: NSView {
     private func setup() {
         wantsLayer = true
         layer?.backgroundColor = NSColor.black.withAlphaComponent(0.35).cgColor
-        layer?.cornerRadius = 26
+        layer?.cornerRadius = HUDDesignTokens.panelCornerRadius
         layer?.cornerCurve = .continuous
 
         let cardW: CGFloat = 410
         let cardH: CGFloat = 200
+        let cardR = HUDDesignTokens.modalCardCornerRadius
+        let innerR = HUDDesignTokens.modalInnerBoxCornerRadius
         let cardFrame = NSRect(x: (bounds.width - cardW) / 2.0, y: (bounds.height - cardH) / 2.0, width: cardW, height: cardH)
 
         cardEffect.frame = cardFrame
@@ -966,16 +976,16 @@ private final class HUDUpdateModalOverlay: NSView {
         cardEffect.blendingMode = .withinWindow
         cardEffect.state = .active
         cardEffect.wantsLayer = true
-        cardEffect.layer?.cornerRadius = 16
+        cardEffect.layer?.cornerRadius = cardR
         cardEffect.layer?.cornerCurve = .continuous
         cardEffect.layer?.masksToBounds = true
 
         cardTintLayer.frame = cardEffect.bounds
-        cardTintLayer.backgroundColor = NSColor(white: 0.10, alpha: 0.78).cgColor
+        cardTintLayer.backgroundColor = HUDDesignTokens.smokyGlassTint(alpha: 0.82).cgColor
         cardEffect.layer?.addSublayer(cardTintLayer)
 
         cardBorderLayer.frame = cardEffect.bounds
-        cardBorderLayer.path = CGPath(roundedRect: cardEffect.bounds.insetBy(dx: 0.5, dy: 0.5), cornerWidth: 15.5, cornerHeight: 15.5, transform: nil)
+        cardBorderLayer.path = CGPath(roundedRect: cardEffect.bounds.insetBy(dx: 0.5, dy: 0.5), cornerWidth: max(0, cardR - 0.5), cornerHeight: max(0, cardR - 0.5), transform: nil)
         cardBorderLayer.fillColor = NSColor.clear.cgColor
         cardBorderLayer.strokeColor = NSColor.white.withAlphaComponent(0.28).cgColor
         cardBorderLayer.lineWidth = 0.75
@@ -986,7 +996,7 @@ private final class HUDUpdateModalOverlay: NSView {
         let iconView = NSImageView(frame: NSRect(x: 16, y: cardH - 16 - 44, width: 44, height: 44))
         iconView.image = NSApp.applicationIconImage
         iconView.wantsLayer = true
-        iconView.layer?.cornerRadius = 10
+        iconView.layer?.cornerRadius = innerR
         iconView.layer?.cornerCurve = .continuous
         iconView.layer?.masksToBounds = true
         cardEffect.addSubview(iconView)
@@ -1234,19 +1244,22 @@ final class HUDContentView: NSView {
     private let nextBtn = TactileCircleButton(frame: NSRect(x: 110, y: 16, width: 30, height: 30), symbolName: "forward.fill", iconSize: 14)
 
     // Auto-Fading Top-Right Controls: [Pin] [Settings] [Close]
+    // On macOS 26+, batched in NSGlassEffectContainerView for single-pass WindowServer glass compositing
     private let topControlsContainer = NSView(frame: NSRect(x: 366, y: 194, width: 106, height: 38))
+    private let topControlsButtonsHost = NSView(frame: NSRect(x: 0, y: 0, width: 106, height: 38))
+    private var topControlsGlassBatcher: NSView?
     private let pinBtn = GlassIconCircleButton(frame: NSRect(x: 6, y: 6, width: 26, height: 26), symbolName: "pin", pointSize: 11, weight: .semibold)
     private let settingsBtn = GlassIconCircleButton(frame: NSRect(x: 40, y: 6, width: 26, height: 26), symbolName: "ellipsis", pointSize: 12, weight: .bold)
     private let closeBtn = GlassIconCircleButton(frame: NSRect(x: 74, y: 6, width: 26, height: 26), symbolName: "chevron.up", pointSize: 10, weight: .bold)
 
-    // Quick Lyrics Offset Pill (shown when offset != 0 or hovering)
-    private let offsetPill = NSView(frame: NSRect(x: 176, y: 202, width: 84, height: 20))
+    // Quick Lyrics Offset Pill (Liquid Glass capsule on macOS 26+, frosted capsule on macOS 13–15)
+    private let offsetPill = AdaptiveGlassSurfaceView(frame: NSRect(x: 176, y: 202, width: 84, height: 20), cornerRadius: 10, darkTintAlpha: 0.34, usesClearGlass: true)
     private let offsetMinusBtn = NSButton(frame: NSRect(x: 2, y: 0, width: 20, height: 20))
     private let offsetValueBtn = NSButton(frame: NSRect(x: 22, y: 0, width: 40, height: 20))
     private let offsetPlusBtn = NSButton(frame: NSRect(x: 62, y: 0, width: 20, height: 20))
 
-    // Non-Blocking Frosted Micro-Toast
-    private let toastView = NSView(frame: NSRect(x: 215, y: 18, width: 210, height: 24))
+    // Non-Blocking Liquid Glass Micro-Toast
+    private let toastView = AdaptiveGlassSurfaceView(frame: NSRect(x: 215, y: 18, width: 210, height: 24), cornerRadius: 12, darkTintAlpha: 0.52, usesClearGlass: false)
     private let toastLabel = NSTextField(labelWithString: "")
     private var toastTimer: Timer?
 
@@ -1299,11 +1312,15 @@ final class HUDContentView: NSView {
         artContentLayer.bounds = artButton.bounds
         artContentLayer.anchorPoint = CGPoint(x: 0.5, y: 0.5)
         artContentLayer.position = CGPoint(x: artButton.bounds.width / 2.0, y: artButton.bounds.height / 2.0)
-        artContentLayer.cornerRadius = 12
+        artContentLayer.cornerRadius = HUDDesignTokens.albumArtCornerRadius
         artContentLayer.cornerCurve = .continuous
         artContentLayer.masksToBounds = true
-        artContentLayer.borderWidth = 0.5
-        artContentLayer.borderColor = NSColor.white.withAlphaComponent(0.14).cgColor
+        artContentLayer.borderWidth = 0.75
+        artContentLayer.borderColor = NSColor.white.withAlphaComponent(0.20).cgColor
+        artButton.layer?.shadowColor = NSColor.black.cgColor
+        artButton.layer?.shadowOpacity = 0.32
+        artButton.layer?.shadowRadius = 8.0
+        artButton.layer?.shadowOffset = CGSize(width: 0, height: -3)
         artButton.layer?.addSublayer(artContentLayer)
 
         let grad = CAGradientLayer()
@@ -1339,7 +1356,7 @@ final class HUDContentView: NSView {
         // Active Source App Badge pinned to bottom-right corner of Album Art
         sourceBadgeView.wantsLayer = true
         sourceBadgeView.imageScaling = .scaleProportionallyUpOrDown
-        sourceBadgeView.layer?.cornerRadius = 5.5
+        sourceBadgeView.layer?.cornerRadius = HUDDesignTokens.sourceBadgeCornerRadius
         sourceBadgeView.layer?.cornerCurve = .continuous
         sourceBadgeView.layer?.masksToBounds = true
         sourceBadgeView.layer?.borderWidth = 1.5
@@ -1431,11 +1448,6 @@ final class HUDContentView: NSView {
         addSubview(lyricsView)
 
         // 3. Quick Lyrics Offset Pill (top-left of lyrics column when offset != 0)
-        offsetPill.wantsLayer = true
-        offsetPill.layer?.backgroundColor = NSColor(white: 0.12, alpha: 0.78).cgColor
-        offsetPill.layer?.cornerRadius = 10
-        offsetPill.layer?.borderWidth = 0.5
-        offsetPill.layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
         offsetPill.isHidden = true
 
         for (btn, title, sel) in [
@@ -1446,10 +1458,10 @@ final class HUDContentView: NSView {
             btn.isBordered = false
             btn.title = title
             btn.font = NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .semibold)
-            btn.contentTintColor = NSColor.white.withAlphaComponent(0.90)
+            btn.contentTintColor = NSColor.white.withAlphaComponent(0.92)
             btn.target = self
             btn.action = sel
-            offsetPill.addSubview(btn)
+            offsetPill.containerView.addSubview(btn)
         }
         addSubview(offsetPill)
 
@@ -1489,24 +1501,22 @@ final class HUDContentView: NSView {
             NotificationCenter.default.post(name: Notification.Name("ClosePopover"), object: nil)
         }
 
-        topControlsContainer.addSubview(pinBtn)
-        topControlsContainer.addSubview(settingsBtn)
-        topControlsContainer.addSubview(closeBtn)
+        topControlsButtonsHost.wantsLayer = true
+        topControlsButtonsHost.layer?.backgroundColor = NSColor.clear.cgColor
+        topControlsButtonsHost.addSubview(pinBtn)
+        topControlsButtonsHost.addSubview(settingsBtn)
+        topControlsButtonsHost.addSubview(closeBtn)
+        rebuildTopControlsBatcher()
         addSubview(topControlsContainer)
 
         // 5. Non-Blocking Micro-Toast
-        toastView.wantsLayer = true
-        toastView.layer?.backgroundColor = NSColor(white: 0.10, alpha: 0.88).cgColor
-        toastView.layer?.cornerRadius = 12
-        toastView.layer?.borderWidth = 0.5
-        toastView.layer?.borderColor = NSColor.white.withAlphaComponent(0.22).cgColor
         toastView.alphaValue = 0.0
         toastView.isHidden = true
         toastLabel.frame = NSRect(x: 10, y: 4, width: 190, height: 15)
         toastLabel.font = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
         toastLabel.textColor = .white
         toastLabel.alignment = .center
-        toastView.addSubview(toastLabel)
+        toastView.containerView.addSubview(toastLabel)
         addSubview(toastView)
 
         // Observe RustCore notifications
@@ -1767,6 +1777,39 @@ final class HUDContentView: NSView {
     @objc private func handleActivateMusicApp() {
         MusicIPCBridge.shared.activateMusicApp()
         NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
+    }
+
+    private func rebuildTopControlsBatcher() {
+        topControlsButtonsHost.removeFromSuperview()
+        topControlsGlassBatcher?.removeFromSuperview()
+        topControlsGlassBatcher = nil
+        if #available(macOS 26.0, *), HUDDesignTokens.isLiquidGlassActive {
+            let batcher = NSGlassEffectContainerView(frame: topControlsContainer.bounds)
+            batcher.autoresizingMask = [.width, .height]
+            batcher.spacing = 8.0
+            batcher.contentView = topControlsButtonsHost
+            topControlsContainer.addSubview(batcher)
+            topControlsGlassBatcher = batcher
+        } else {
+            topControlsContainer.addSubview(topControlsButtonsHost)
+        }
+    }
+
+    func refreshGlassAppearance() {
+        artContentLayer.cornerRadius = HUDDesignTokens.albumArtCornerRadius
+        sourceBadgeView.layer?.cornerRadius = HUDDesignTokens.sourceBadgeCornerRadius
+        pinBtn.refreshMaterial()
+        settingsBtn.refreshMaterial()
+        closeBtn.refreshMaterial()
+        rebuildTopControlsBatcher()
+        offsetPill.rebuildMaterialSurface()
+        for btn in [offsetMinusBtn, offsetValueBtn, offsetPlusBtn] {
+            btn.removeFromSuperview()
+            offsetPill.containerView.addSubview(btn)
+        }
+        toastView.rebuildMaterialSurface()
+        toastLabel.removeFromSuperview()
+        toastView.containerView.addSubview(toastLabel)
     }
 
     func tickScrubberNow() {

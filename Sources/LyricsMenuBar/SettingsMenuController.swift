@@ -305,6 +305,30 @@ final class SettingsMenuController: NSObject {
         let appearanceItem = NSMenuItem(title: "Appearance & Performance", action: nil, keyEquivalent: "")
         let appearanceMenu = makeMenu(title: "Appearance & Performance")
 
+        if AppCapabilities.supportsLiquidGlass {
+            let currentStyle = GlassStylePreset.current
+            let glassStyleItem = NSMenuItem(title: "Liquid Glass Style", action: nil, keyEquivalent: "")
+            let glassStyleMenu = makeMenu(title: "Liquid Glass Style")
+
+            let regularItem = NSMenuItem(title: "Regular (Recommended)", action: #selector(setGlassStyle(_:)), keyEquivalent: "")
+            regularItem.target = self
+            regularItem.representedObject = GlassStylePreset.regular.rawValue
+            regularItem.isEnabled = !isUltraLight
+            regularItem.state = (!isUltraLight && currentStyle == .regular) ? .on : .off
+            glassStyleMenu.addItem(regularItem)
+
+            let clearItem = NSMenuItem(title: "Clear Glass (Glasswork)", action: #selector(setGlassStyle(_:)), keyEquivalent: "")
+            clearItem.target = self
+            clearItem.representedObject = GlassStylePreset.clear.rawValue
+            clearItem.isEnabled = !isUltraLight
+            clearItem.state = (!isUltraLight && currentStyle == .clear) ? .on : .off
+            glassStyleMenu.addItem(clearItem)
+
+            glassStyleItem.submenu = glassStyleMenu
+            appearanceMenu.addItem(glassStyleItem)
+            appearanceMenu.addItem(.separator())
+        }
+
         let ultraLightItem = NSMenuItem(title: "Reduce Glass & Blur Effects (60 FPS Lightweight)", action: #selector(toggleUltraLightMode), keyEquivalent: "")
         ultraLightItem.target = self
         ultraLightItem.state = isUltraLight ? .on : .off
@@ -487,6 +511,12 @@ final class SettingsMenuController: NSObject {
         alert.addButton(withTitle: "OK")
         NSApp.activate(ignoringOtherApps: true)
         alert.runModal()
+    }
+
+    @objc private func setGlassStyle(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String else { return }
+        UserDefaults.standard.set(raw, forKey: AppSettingKey.glassStyle)
+        NotificationCenter.default.post(name: Notification.Name("GlassStyleChanged"), object: nil)
     }
 
     @objc private func toggleUltraLightMode() {

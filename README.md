@@ -5,15 +5,15 @@
 </p>
 
 <p align="center">
-  <strong>v2.1.0 — Rust Core Engine + Pure AppKit 60 FPS Universal Lyrics, Bi-Directional Browser Seek, Timeline Scrubber, Floating Glass HUD, Audio Visualizer &amp; Force Touch Haptics for macOS 13.0+.</strong>
+  <strong>v2.2.0 — Native macOS 26 Liquid Glass + Concentric macOS 13–15 Control Center UI, Rust Core Engine, Pure AppKit 60 FPS, Bi-Directional Browser Seek &amp; Force Touch Haptics for macOS 13.0+.</strong>
 </p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/Platform-macOS%2013.0%2B-blue?style=flat-square&logo=apple" alt="Platform">
   <img src="https://img.shields.io/badge/Core-Rust%20Staticlib-DEA584?style=flat-square&logo=rust" alt="Rust">
-  <img src="https://img.shields.io/badge/UI-Pure%20AppKit%20%2F%20CALayer-orange?style=flat-square&logo=swift" alt="AppKit">
+  <img src="https://img.shields.io/badge/UI-Pure%20AppKit%20%2F%20Liquid%20Glass-orange?style=flat-square&logo=swift" alt="AppKit">
   <img src="https://img.shields.io/badge/SwiftUI-0%25-brightgreen?style=flat-square" alt="Zero SwiftUI">
-  <img src="https://img.shields.io/badge/Release-v2.1.0-emerald?style=flat-square" alt="Version">
+  <img src="https://img.shields.io/badge/Release-v2.2.0-emerald?style=flat-square" alt="Version">
   <img src="https://img.shields.io/badge/Architecture-Apple%20Silicon%20%2F%20Intel-purple?style=flat-square" alt="Arch">
   <img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="License">
 </p>
@@ -143,7 +143,7 @@ Unsupported macOS 14.2+ tap features are automatically greyed out on macOS 13 Ve
 > [!NOTE]
 > **End users do NOT need Rust, Cargo, or Xcode installed.** The Rust engine is statically compiled into the universal macOS executable (`otool -L` links only standard macOS system frameworks).
 
-1. Download **`LyricsMenuBar-2.1.0.dmg`** (~7.6 MB Universal `arm64` + `x86_64`) from [GitHub Releases](https://github.com/tum212/Lyrics-Menu-Bar/releases).
+1. Download **`LyricsMenuBar-2.2.0.dmg`** (~7.7 MB Universal `arm64` + `x86_64`) from [GitHub Releases](https://github.com/tum212/Lyrics-Menu-Bar/releases).
 2. Drag **Lyrics Menu Bar** into `/Applications`.
 3. Open **Lyrics Menu Bar** from `/Applications` or Spotlight and allow **Automation** permissions when prompted *(and **System Audio Recording** on macOS 14.2+ if using the live waveform visualizer or haptics)*.
 

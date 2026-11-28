@@ -135,6 +135,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let nc = NotificationCenter.default
         nc.addObserver(self, selector: #selector(handleUserDefaultsChanged), name: UserDefaults.didChangeNotification, object: nil)
         nc.addObserver(self, selector: #selector(handleUltraLightModeChanged), name: Notification.Name("UltraLightModeChanged"), object: nil)
+        nc.addObserver(self, selector: #selector(handleUltraLightModeChanged), name: Notification.Name("GlassStyleChanged"), object: nil)
         nc.addObserver(self, selector: #selector(handleClosePopover), name: Notification.Name("ClosePopover"), object: nil)
         nc.addObserver(self, selector: #selector(handleAudioFeaturesDisabled), name: Notification.Name("AudioFeaturesDisabled"), object: nil)
         nc.addObserver(self, selector: #selector(handleAudioFeaturesEnabled), name: Notification.Name("AudioFeaturesEnabled"), object: nil)
@@ -188,7 +189,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             self.panel?.isMovableByWindowBackground = self.isHUDPinned || showing
         }
         self.hudContentView = hudContent
-        glassView.addSubview(hudContent)
+        glassView.setEmbeddedContent(hudContent)
 
         panel.contentView = glassView
         panel.delegate = self
@@ -777,6 +778,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc private func handleUltraLightModeChanged() {
         refreshCachedPrefs()
         glassView?.updateForPerformanceMode()
+        hudContentView?.refreshGlassAppearance()
         syncAudioTapState()
         syncMenuBarTimerState()
         updateMenuBar()
@@ -1078,6 +1080,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                         crossfadePrevious: shouldCrossfade
                     )
                     cachedWaveformTheme = waveformBars > 0 ? ColorExtractor.extractWaveformTheme(from: directImage) : .fallback
+                    if !isUltraLight {
+                        let themeForTint = waveformBars > 0 ? cachedWaveformTheme : ColorExtractor.extractWaveformTheme(from: directImage)
+                        glassView?.updateAlbumAccentColor(themeForTint.accentColor)
+                    } else {
+                        glassView?.updateAlbumAccentColor(nil)
+                    }
                 } else {
                     hasRealAlbumArt = false
                     menuBarCanvasView?.setArtwork(
@@ -1088,6 +1096,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                         crossfadePrevious: false
                     )
                     cachedWaveformTheme = .fallback
+                    glassView?.updateAlbumAccentColor(nil)
                 }
             }
 
