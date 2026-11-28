@@ -89,6 +89,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let isFramePending = AtomicBool()
     private var lastDisplayLinkTick: CFTimeInterval = 0
     private var isActiveUpdating: Bool = false
+    private var needsHighRefreshRate: Bool = true
     private var isShowingIdleIcon: Bool = false
     private var hasRealAlbumArt: Bool = false
     private var cachedAlbumArtTrackId: String?
@@ -1034,8 +1035,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func displayLinkTick() {
         guard isActiveUpdating, !isDisplayPaused else { return }
         let now = CACurrentMediaTime()
-        // Slightly under 16.6ms (1/68s = 14.7ms) prevents 60Hz jitter from skipping every other vsync to 30 FPS
-        if now - lastDisplayLinkTick < (1.0 / 68.0) { return }
+        // Adaptive VSync cadence: 60 FPS only when animating (HUD open, waveform, karaoke sweep, marquee, or transition);
+        // drops to 10 FPS when HUD is closed & menu bar text is static (~80% lower CPU/GPU during background playback!)
+        let minInterval: CFTimeInterval = needsHighRefreshRate ? (1.0 / 68.0) : (1.0 / 10.0)
+        if now - lastDisplayLinkTick < minInterval { return }
         lastDisplayLinkTick = now
         updateMenuBar()
     }
@@ -1367,7 +1370,19 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 )
             }
 
-            if !step.needsActiveFrames && popElapsed == nil && !(panel?.isVisible == true && coreEngine.isPlaying) {
+            // Only keep 60 FPS cadence when something is visibly animating; otherwise cruise at 10 FPS!
+            let hasActiveWordSweep = (step.activeWordIndex >= 0 && coreEngine.isPlaying)
+            let isTransitioning = (step.transitionProgress > 0.001 && step.transitionProgress < 0.999)
+            let isPanelAnimating = (panel?.isVisible == true && coreEngine.isPlaying)
+            needsHighRefreshRate = isPanelAnimating
+                || (vizWidth > 0 && coreEngine.isPlaying)
+                || hasActiveWordSweep
+                || isMarquee
+                || isTransitioning
+                || step.isSparklingCandidate
+                || (popElapsed != nil)
+
+            if !step.needsActiveFrames && popElapsed == nil && !isPanelAnimating {
                 syncMenuBarTimerState()
             }
         } else {

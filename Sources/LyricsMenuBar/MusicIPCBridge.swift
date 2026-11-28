@@ -539,6 +539,7 @@ private final class OSAScriptExecutor: @unchecked Sendable {
         if(!root) return list;
         var els=root.querySelectorAll('video,audio');
         for(var i=0;i<els.length;i++) list.push(els[i]);
+        if(list.length>0) return list;
         var all=root.querySelectorAll('*');
         for(var j=0;j<all.length;j++){if(all[j].shadowRoot) list=list.concat(findMedia(all[j].shadowRoot));}
         return list;
@@ -1701,18 +1702,18 @@ public final class MusicIPCBridge: NSObject {
         pollActivePlayer()
     }
 
-    // MARK: - Adaptive Polling Scheduler (1.2s browser active, 2.0s native active, 3.5s idle)
+    // MARK: - Adaptive Polling Scheduler (2.0s browser active, 2.5s native active, 5.0s idle)
 
-    private var currentPollInterval: TimeInterval = 2.0
+    private var currentPollInterval: TimeInterval = 2.5
 
     private func ensurePollingInterval(isPlaying: Bool, isBrowserActive: Bool) {
         let target: TimeInterval
         if isPlaying && isBrowserActive {
-            target = 1.2
-        } else if isPlaying {
             target = 2.0
+        } else if isPlaying {
+            target = 2.5
         } else {
-            target = 3.5
+            target = 5.0
         }
         if timer == nil || abs(currentPollInterval - target) > 0.15 {
             scheduleTimer(interval: target)

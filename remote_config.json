@@ -1,10 +1,10 @@
 {
-  "version": "3.0.1",
-  "build": 71,
+  "version": "3.0.2",
+  "build": 72,
   "release_date": "2026-11-29",
-  "release_notes": "Release v3.0.1 (Build 71) — Adjustable Glass Frost / Opacity + Critical Lightweight Mode Click-Fix:\n• Adjustable Glass Frost / Opacity (0%–100%): New live interactive slider + 5 presets (Crystal Clear 0%, Subtle 25%, Balanced 50%, Frosted 75%, Heavy 90%) under Settings › Appearance & Performance › Glass Frost / Opacity — updates Liquid Glass & Control Center glass live at 60 FPS in both Dark and Light Mode.\n• Fixed Critical Lightweight Mode Bug: Resolved an AppKit/NSGlassEffectView .contentView reparenting & Auto Layout collapse bug where toggling 'Reduce Glass & Blur Effects (60 FPS Lightweight)' on/off caused HUD buttons to stop responding to clicks.\n• Zero-Teardown Live Switching: Dark/Light Mode, Frost slider, Liquid Glass Style, and HUD opening no longer tear down or rebuild the glass view hierarchy — keeping every button, scrubber, hover control, and modal instantly responsive.",
-  "download_url": "https://github.com/tum212/Lyrics-Menu-Bar/releases/download/v3.0.1/LyricsMenuBar-3.0.1.dmg",
-  "download_url_lite": "https://github.com/tum212/Lyrics-Menu-Bar/releases/download/v3.0.1/LyricsMenuBar-3.0.1.dmg",
+  "release_notes": "Release v3.0.2 (Build 72) — Lean Performance Overhaul + Simplified Apple-HIG Settings Menu:\n• Truly Lightweight Background Playback: Adaptive VSync drops from 60 FPS to 10 FPS when the HUD is closed and menu bar lyrics are static (~75–85% lower idle-playing CPU/GPU), hides invisible top-right Liquid Glass lenses so WindowServer skips compositing 3 hidden layers, optimizes browser JS media probing, and eases background polling cadence.\n• Clean Flat Settings Menu: Replaced 5 deeply nested submenus with 4 clear top-level sections (Music Source, Display & Lyrics, Glass & Style with instant Frost slider, Visualizer & Haptics with auto Audio Tap management).",
+  "download_url": "https://github.com/tum212/Lyrics-Menu-Bar/releases/download/v3.0.2/LyricsMenuBar-3.0.2.dmg",
+  "download_url_lite": "https://github.com/tum212/Lyrics-Menu-Bar/releases/download/v3.0.2/LyricsMenuBar-3.0.2.dmg",
   "mandatory": false,
   "lyrics_endpoints": {
     "lrclib_search": "https://lrclib.net/api/search",

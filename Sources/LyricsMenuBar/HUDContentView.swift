@@ -1595,6 +1595,7 @@ final class HUDContentView: NSView {
         topControlsContainer.wantsLayer = true
         topControlsContainer.layer?.backgroundColor = NSColor.clear.cgColor
         topControlsContainer.alphaValue = 0.0
+        topControlsContainer.isHidden = true
 
         let onBtnHover: (Bool) -> Void = { [weak self] hovering in
             guard let self else { return }
@@ -1694,6 +1695,7 @@ final class HUDContentView: NSView {
     func revealTopControls(scheduleFadeOut: Bool = true) {
         controlsFadeTimer?.invalidate()
         controlsFadeTimer = nil
+        topControlsContainer.isHidden = false
         if !isTopControlsVisible || topControlsContainer.alphaValue < 0.99 {
             isTopControlsVisible = true
             NSAnimationContext.runAnimationGroup { ctx in
@@ -1736,11 +1738,13 @@ final class HUDContentView: NSView {
         controlsFadeTimer?.invalidate()
         controlsFadeTimer = nil
         isTopControlsVisible = false
-        NSAnimationContext.runAnimationGroup { ctx in
+        let pinnedNow = isPinned
+        NSAnimationContext.runAnimationGroup({ ctx in
             ctx.duration = duration
             ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-            if isPinned {
+            if pinnedNow {
                 // Keep subtle Pin indicator visible when pinned while Settings/Close vanish
+                topControlsContainer.isHidden = false
                 topControlsContainer.animator().alphaValue = 1.0
                 pinBtn.animator().alphaValue = 0.50
                 settingsBtn.animator().alphaValue = 0.0
@@ -1748,7 +1752,14 @@ final class HUDContentView: NSView {
             } else {
                 topControlsContainer.animator().alphaValue = 0.0
             }
-        }
+        }, completionHandler: {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if !self.isTopControlsVisible && !self.isPinned && self.topControlsContainer.alphaValue < 0.05 {
+                    self.topControlsContainer.isHidden = true
+                }
+            }
+        })
     }
 
     func resetTopControlsVisibility() {
@@ -1756,12 +1767,14 @@ final class HUDContentView: NSView {
         controlsFadeTimer = nil
         isTopControlsVisible = false
         if isPinned {
+            topControlsContainer.isHidden = false
             topControlsContainer.alphaValue = 1.0
             pinBtn.alphaValue = 0.50
             settingsBtn.alphaValue = 0.0
             closeBtn.alphaValue = 0.0
         } else {
             topControlsContainer.alphaValue = 0.0
+            topControlsContainer.isHidden = true
         }
     }
 
