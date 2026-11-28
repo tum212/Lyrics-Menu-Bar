@@ -155,7 +155,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let nc = NotificationCenter.default
         nc.addObserver(self, selector: #selector(handleUserDefaultsChanged), name: UserDefaults.didChangeNotification, object: nil)
         nc.addObserver(self, selector: #selector(handleUltraLightModeChanged), name: Notification.Name("UltraLightModeChanged"), object: nil)
-        nc.addObserver(self, selector: #selector(handleUltraLightModeChanged), name: Notification.Name("GlassStyleChanged"), object: nil)
+        nc.addObserver(self, selector: #selector(handleGlassStyleOrFrostChanged), name: Notification.Name("GlassStyleChanged"), object: nil)
+        nc.addObserver(self, selector: #selector(handleGlassStyleOrFrostChanged), name: Notification.Name("GlassFrostChanged"), object: nil)
+        nc.addObserver(self, selector: #selector(handleSpecularEdgeChanged), name: Notification.Name("SpecularEdgeChanged"), object: nil)
         nc.addObserver(self, selector: #selector(handleClosePopover), name: Notification.Name("ClosePopover"), object: nil)
         nc.addObserver(self, selector: #selector(handleAudioFeaturesDisabled), name: Notification.Name("AudioFeaturesDisabled"), object: nil)
         nc.addObserver(self, selector: #selector(handleAudioFeaturesEnabled), name: Notification.Name("AudioFeaturesEnabled"), object: nil)
@@ -339,11 +341,22 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private func refreshForLiveAppearanceChange() {
-        glassView?.updateForPerformanceMode()
-        hudContentView?.refreshGlassAppearance()
+        // Zero-teardown live update — never reparent views when switching Dark <-> Light Mode!
+        glassView?.applyTintColors()
+        hudContentView?.refreshSurfaceTintsOnly()
         panel?.hasShadow = !HUDDesignTokens.isLiquidGlassActive
         panel?.invalidateShadow()
         updateMenuBar()
+    }
+
+    @objc private func handleGlassStyleOrFrostChanged() {
+        // Zero-teardown live update for Liquid Glass Style (.clear/.regular) & Frost Slider/Presets (0%-100%)
+        glassView?.applyGlassStyleAndFrost()
+        hudContentView?.refreshSurfaceTintsOnly()
+    }
+
+    @objc private func handleSpecularEdgeChanged() {
+        glassView?.applySpecularEdgeSetting()
     }
 
     // MARK: - System Sleep / Wake / Screen Lock / Screen Hot-Plug Resilience
@@ -632,7 +645,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         panel.invalidateShadow()
 
         coreEngine.isPanelVisible = true
-        hudContentView?.refreshGlassAppearance()
+        hudContentView?.refreshSurfaceTintsOnly()
         hudContentView?.tickScrubberNow()
         hudContentView?.lyricsView.snapScrollToActive()
         hudContentView?.lyricsView.renderNow(force: true)
@@ -938,10 +951,22 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     @objc private func handleUltraLightModeChanged() {
+        // Never tear down view hierarchy synchronously while an NSMenu anchored to settingsBtn is still on the stack
+        if SettingsMenuController.isPresentingModal {
+            DispatchQueue.main.async { [weak self] in
+                self?.applyUltraLightModeChanged()
+            }
+            return
+        }
+        applyUltraLightModeChanged()
+    }
+
+    private func applyUltraLightModeChanged() {
         refreshCachedPrefs()
         glassView?.updateForPerformanceMode()
         hudContentView?.refreshGlassAppearance()
         panel?.hasShadow = !HUDDesignTokens.isLiquidGlassActive
+        panel?.layoutIfNeeded()
         panel?.invalidateShadow()
         syncAudioTapState()
         syncMenuBarTimerState()

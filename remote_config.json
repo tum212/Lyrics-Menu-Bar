@@ -1,10 +1,10 @@
 {
-  "version": "3.0.0",
-  "build": 70,
+  "version": "3.0.1",
+  "build": 71,
   "release_date": "2026-11-29",
-  "release_notes": "Release v3.0.0 (Build 70) — Crystal-Clear Control Center Liquid Glass + Real-Time System Dark/Light Mode + 4-Agent Full-System QA:\n• Crystal-Clear Control Center Liquid Glass (macOS 26+): Pure untinted NSGlassEffectView (.clear default) with zero murky tint, zero double border, and zero rectangular shadow box — matching macOS 26 Tahoe Control Center glass clarity.\n• Real-Time System Dark & Light Mode: Instant live appearance switching across the HUD, lyrics typography, icons, timeline scrubber, modals, and menus without restarting.\n• Concentric OS-Symmetric Control Center Corners (macOS 13–15): Rounded 9-slice vibrancy mask (18pt outer shell, 10pt album cover, 12pt modal cards) with zero square corner bleed and 60 FPS Lightweight Mode for Intel MacBook 12\" (2017).\n• 4-Agent Full-System QA Hardening: Fixed 35+ bugs across Rust core (lyrics TOCTOU race, LRC [offset] sign, Thai/CJK eLRC spacing, YouTube non-music word-boundary gating, Haptics UAF & Condvar wakeup, AudioTap lock & route switch), Browser Sync/Seek (Arc tabs, Spotify Web remaining duration & Canvas hijack, Safari WebKit.GPU audio), OTA updater security & rollback, and Thai keyboard shortcuts.",
-  "download_url": "https://github.com/tum212/Lyrics-Menu-Bar/releases/download/v3.0.0/LyricsMenuBar-3.0.0.dmg",
-  "download_url_lite": "https://github.com/tum212/Lyrics-Menu-Bar/releases/download/v3.0.0/LyricsMenuBar-3.0.0.dmg",
+  "release_notes": "Release v3.0.1 (Build 71) — Adjustable Glass Frost / Opacity + Critical Lightweight Mode Click-Fix:\n• Adjustable Glass Frost / Opacity (0%–100%): New live interactive slider + 5 presets (Crystal Clear 0%, Subtle 25%, Balanced 50%, Frosted 75%, Heavy 90%) under Settings › Appearance & Performance › Glass Frost / Opacity — updates Liquid Glass & Control Center glass live at 60 FPS in both Dark and Light Mode.\n• Fixed Critical Lightweight Mode Bug: Resolved an AppKit/NSGlassEffectView .contentView reparenting & Auto Layout collapse bug where toggling 'Reduce Glass & Blur Effects (60 FPS Lightweight)' on/off caused HUD buttons to stop responding to clicks.\n• Zero-Teardown Live Switching: Dark/Light Mode, Frost slider, Liquid Glass Style, and HUD opening no longer tear down or rebuild the glass view hierarchy — keeping every button, scrubber, hover control, and modal instantly responsive.",
+  "download_url": "https://github.com/tum212/Lyrics-Menu-Bar/releases/download/v3.0.1/LyricsMenuBar-3.0.1.dmg",
+  "download_url_lite": "https://github.com/tum212/Lyrics-Menu-Bar/releases/download/v3.0.1/LyricsMenuBar-3.0.1.dmg",
   "mandatory": false,
   "lyrics_endpoints": {
     "lrclib_search": "https://lrclib.net/api/search",

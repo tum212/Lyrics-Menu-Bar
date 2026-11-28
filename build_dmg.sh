@@ -11,14 +11,14 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 APP_TITLE="Lyrics Menu Bar"
 PLIST_SRC="Sources/LyricsMenuBar/Info.plist"
-DMG_NAME="LyricsMenuBar-3.0.0.dmg"
+DMG_NAME="LyricsMenuBar-3.0.1.dmg"
 VOLUME_NAME="Lyrics Menu Bar"
 MIN_OS="13.0"
 DMG_STAGING="$SCRIPT_DIR/.dmg_staging_Universal"
 
 echo ""
 echo "╔═══════════════════════════════════════════════════════════╗"
-echo "║  Building ${APP_TITLE} v3.0.0 Rust+AppKit (macOS ${MIN_OS}+) ║"
+echo "║  Building ${APP_TITLE} v3.0.1 Rust+AppKit (macOS ${MIN_OS}+) ║"
 echo "╚═══════════════════════════════════════════════════════════╝"
 
 # ----- 0. BUILD RUST CORE ENGINE (arm64 + x86_64 -> universal) -------

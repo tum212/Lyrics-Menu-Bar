@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <strong>v3.0.0 — Crystal-Clear Control Center Liquid Glass (macOS 26+), Real-Time System Dark/Light Mode, Concentric macOS 13–15 Control Center UI, Rust Core Engine, Pure AppKit 60 FPS &amp; Bi-Directional Browser Seek for macOS 13.0+.</strong>
+  <strong>v3.0.1 — Crystal-Clear Control Center Liquid Glass with Live Frost/Opacity Slider (macOS 26+), Real-Time System Dark/Light Mode, Concentric macOS 13–15 Control Center UI, Rust Core Engine &amp; Pure AppKit 60 FPS for macOS 13.0+.</strong>
 </p>
 
 <p align="center">
@@ -13,7 +13,7 @@
   <img src="https://img.shields.io/badge/Core-Rust%20Staticlib-DEA584?style=flat-square&logo=rust" alt="Rust">
   <img src="https://img.shields.io/badge/UI-Pure%20AppKit%20%2F%20Liquid%20Glass-orange?style=flat-square&logo=swift" alt="AppKit">
   <img src="https://img.shields.io/badge/SwiftUI-0%25-brightgreen?style=flat-square&logo=swift" alt="Zero SwiftUI">
-  <img src="https://img.shields.io/badge/Release-v3.0.0-emerald?style=flat-square" alt="Version">
+  <img src="https://img.shields.io/badge/Release-v3.0.1-emerald?style=flat-square" alt="Version">
   <img src="https://img.shields.io/badge/Architecture-Apple%20Silicon%20%2F%20Intel-purple?style=flat-square" alt="Arch">
   <img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="License">
 </p>

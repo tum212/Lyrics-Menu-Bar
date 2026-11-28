@@ -108,6 +108,11 @@ private final class TactileCircleButton: NSView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        if window == nil {
+            isHovered = false
+            isPressed = false
+            contentLayer.transform = CATransform3DIdentity
+        }
         updateSymbol(symbolName)
         updateAppearance()
     }
@@ -225,6 +230,15 @@ private final class FadeablePassthroughView: NSView {
         guard alphaValue >= 0.05 else { return nil }
         return super.hitTest(point)
     }
+
+    override func layout() {
+        super.layout()
+        for sub in subviews where sub.translatesAutoresizingMaskIntoConstraints {
+            if sub.frame != bounds {
+                sub.frame = bounds
+            }
+        }
+    }
 }
 
 @MainActor
@@ -283,8 +297,16 @@ private final class GlassIconCircleButton: NSView {
 
     func refreshMaterial() {
         glassSurface.rebuildMaterialSurface()
-        iconOverlayView.removeFromSuperview()
-        glassSurface.containerView.addSubview(iconOverlayView)
+        iconOverlayView.frame = glassSurface.containerView.bounds
+        if iconOverlayView.superview !== glassSurface.containerView {
+            iconOverlayView.removeFromSuperview()
+            glassSurface.containerView.addSubview(iconOverlayView)
+        }
+        updateSymbolTexture()
+    }
+
+    func refreshTintOnly() {
+        glassSurface.refreshTintAndFrost()
         updateSymbolTexture()
     }
 
@@ -304,6 +326,10 @@ private final class GlassIconCircleButton: NSView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        if window == nil {
+            isPointerInside = false
+            iconLayer.opacity = 1.0
+        }
         updateBorderAndSymbol()
     }
 
@@ -808,6 +834,16 @@ private final class HUDBrowserSyncOverlay: NSView {
         applyAppearanceColors()
     }
 
+    func refreshMaterial() {
+        cardGlass.rebuildMaterialSurface()
+        applyAppearanceColors()
+    }
+
+    func refreshTint() {
+        cardGlass.refreshTintAndFrost()
+        applyAppearanceColors()
+    }
+
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
         applyAppearanceColors()
@@ -1037,6 +1073,16 @@ private final class HUDUpdateModalOverlay: NSView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        applyAppearanceColors()
+    }
+
+    func refreshMaterial() {
+        cardGlass.rebuildMaterialSurface()
+        applyAppearanceColors()
+    }
+
+    func refreshTint() {
+        cardGlass.refreshTintAndFrost()
         applyAppearanceColors()
     }
 
@@ -1326,6 +1372,7 @@ final class HUDContentView: NSView {
     private let topControlsContainer = FadeablePassthroughView(frame: NSRect(x: 366, y: 194, width: 106, height: 38))
     private let topControlsButtonsHost = NSView(frame: NSRect(x: 0, y: 0, width: 106, height: 38))
     private var topControlsGlassBatcher: NSView?
+    private var renderedTopControlsLiquidMode: Bool?
     private let pinBtn = GlassIconCircleButton(frame: NSRect(x: 6, y: 6, width: 26, height: 26), symbolName: "pin", pointSize: 11, weight: .semibold)
     private let settingsBtn = GlassIconCircleButton(frame: NSRect(x: 40, y: 6, width: 26, height: 26), symbolName: "ellipsis", pointSize: 12, weight: .bold)
     private let closeBtn = GlassIconCircleButton(frame: NSRect(x: 74, y: 6, width: 26, height: 26), symbolName: "chevron.up", pointSize: 10, weight: .bold)
@@ -1620,7 +1667,7 @@ final class HUDContentView: NSView {
         if let existing = hudTrackingAreaRef { removeTrackingArea(existing) }
         let area = NSTrackingArea(
             rect: bounds,
-            options: [.mouseEnteredAndExited, .mouseMoved, .activeInKeyWindow, .inVisibleRect],
+            options: [.mouseEnteredAndExited, .mouseMoved, .activeAlways, .inVisibleRect],
             owner: self,
             userInfo: nil
         )
@@ -1869,12 +1916,25 @@ final class HUDContentView: NSView {
         NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
     }
 
-    private func rebuildTopControlsBatcher() {
+    private func rebuildTopControlsBatcher(force: Bool = false) {
+        let targetLiquid = HUDDesignTokens.isLiquidGlassActive
+        if !force && renderedTopControlsLiquidMode == targetLiquid {
+            return
+        }
+        renderedTopControlsLiquidMode = targetLiquid
+
+        // CRITICAL: Detach contentView BEFORE removing NSGlassEffectContainerView and restore tAMIC = true!
+        if #available(macOS 26.0, *), let batcher = topControlsGlassBatcher as? NSGlassEffectContainerView {
+            batcher.contentView = nil
+        }
         topControlsButtonsHost.removeFromSuperview()
         topControlsGlassBatcher?.removeFromSuperview()
         topControlsGlassBatcher = nil
-        if #available(macOS 26.0, *), HUDDesignTokens.isLiquidGlassActive {
-            let batcher = NSGlassEffectContainerView(frame: topControlsContainer.bounds)
+
+        restoreFrameBasedHost(topControlsButtonsHost, frame: topControlsContainer.bounds)
+
+        if #available(macOS 26.0, *), targetLiquid {
+            let batcher = ClickSafeGlassContainerView(frame: topControlsContainer.bounds)
             batcher.autoresizingMask = [.width, .height]
             batcher.spacing = 8.0
             batcher.contentView = topControlsButtonsHost
@@ -1883,8 +1943,11 @@ final class HUDContentView: NSView {
         } else {
             topControlsContainer.addSubview(topControlsButtonsHost)
         }
+        topControlsContainer.needsLayout = true
+        topControlsContainer.layoutSubtreeIfNeeded()
     }
 
+    /// Full material rebuild called ONLY when Liquid Glass <-> Lightweight mode actually changes.
     func refreshGlassAppearance() {
         let artR = HUDDesignTokens.albumArtCornerRadius
         artContentLayer.cornerRadius = artR
@@ -1895,13 +1958,23 @@ final class HUDContentView: NSView {
         closeBtn.refreshMaterial()
         rebuildTopControlsBatcher()
         offsetPill.rebuildMaterialSurface()
-        for btn in [offsetMinusBtn, offsetValueBtn, offsetPlusBtn] {
-            btn.removeFromSuperview()
-            offsetPill.containerView.addSubview(btn)
-        }
         toastView.rebuildMaterialSurface()
-        toastLabel.removeFromSuperview()
-        toastView.containerView.addSubview(toastLabel)
+        browserSyncModal?.refreshMaterial()
+        updateModal?.refreshMaterial()
+        applyAppearanceColors()
+        needsLayout = true
+        layoutSubtreeIfNeeded()
+    }
+
+    /// Zero-teardown live update for Dark/Light Mode, Frost Level, Glass Style, and HUD Open.
+    func refreshSurfaceTintsOnly() {
+        pinBtn.refreshTintOnly()
+        settingsBtn.refreshTintOnly()
+        closeBtn.refreshTintOnly()
+        offsetPill.refreshTintAndFrost()
+        toastView.refreshTintAndFrost()
+        browserSyncModal?.refreshTint()
+        updateModal?.refreshTint()
         applyAppearanceColors()
     }
 

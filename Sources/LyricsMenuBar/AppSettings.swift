@@ -31,6 +31,34 @@ public enum GlassStylePreset: String, Sendable {
     }
 }
 
+/// Adjustable Glass Frost / Opacity (0% = Crystal Clear Control Center, 100% = Deep Frosted Matte).
+/// Works live on macOS 26+ Liquid Glass AND macOS 13–15 / Lightweight Mode without any view teardown.
+public enum GlassFrostSetting {
+    public static let presets: [(percent: Int, label: String)] = [
+        (0, "Crystal Clear (0%)"),
+        (25, "Subtle Frost (25%)"),
+        (50, "Balanced Frost (50%)"),
+        (75, "Frosted (75%)"),
+        (90, "Heavy Frost (90%)")
+    ]
+
+    public static var defaultPercent: Int {
+        AppCapabilities.supportsLiquidGlass ? 0 : 25
+    }
+
+    public static var currentPercent: Int {
+        let ud = UserDefaults.standard
+        guard ud.object(forKey: AppSettingKey.glassFrostLevel) != nil else {
+            return defaultPercent
+        }
+        return min(100, max(0, ud.integer(forKey: AppSettingKey.glassFrostLevel)))
+    }
+
+    public static var currentFraction: CGFloat {
+        CGFloat(currentPercent) / 100.0
+    }
+}
+
 /// Concentric, OS-symmetric corner geometry matching macOS Control Center on each OS generation.
 /// - macOS 26+ (Tahoe Liquid Glass): 26pt outer squircle, 14pt concentric art, 18pt modal card.
 /// - macOS 13–15 (Ventura / Sonoma / Sequoia): 18pt Control Center outer radius, 10pt art, 12pt modal card.
@@ -141,6 +169,7 @@ public enum AppSettingKey {
     // Performance & Glass Material
     public static let ultraLightMode = "ultraLightMode"
     public static let glassStyle = "glassStyle"
+    public static let glassFrostLevel = "glassFrostLevel"
 
     // Lyrics & Focus
     public static let lyricsFocusMode = "lyricsFocusMode"
@@ -179,6 +208,7 @@ public enum AppDefaults {
         // Intentionally omit `ultraLightMode` from register(defaults:) so runtime Low Power Mode changes work dynamically
         UserDefaults.standard.register(defaults: [
             AppSettingKey.glassStyle: GlassStylePreset.clear.rawValue,
+            AppSettingKey.glassFrostLevel: GlassFrostSetting.defaultPercent,
             AppSettingKey.lyricsFocusMode: true,
             AppSettingKey.lyricsMaxWidth: 200,
             AppSettingKey.showLyrics: true,

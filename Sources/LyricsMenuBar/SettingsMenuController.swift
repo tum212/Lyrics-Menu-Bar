@@ -1,6 +1,55 @@
 import AppKit
 
-// MARK: - Native NSMenu for Settings & Right-Click Menu Bar Quick Menu (v2.1.0)
+// MARK: - Live Interactive Frost / Opacity Slider Inside NSMenu
+@MainActor
+private final class GlassFrostSliderMenuView: NSView {
+    private let titleLabel = NSTextField(labelWithString: "Frost / Opacity")
+    private let valueLabel = NSTextField(labelWithString: "0%")
+    private let slider: NSSlider
+    var onValueChanged: ((Int) -> Void)?
+
+    init(initialPercent: Int) {
+        self.slider = NSSlider(value: Double(initialPercent), minValue: 0, maxValue: 100, target: nil, action: nil)
+        super.init(frame: NSRect(x: 0, y: 0, width: 216, height: 48))
+
+        titleLabel.frame = NSRect(x: 16, y: 27, width: 130, height: 15)
+        titleLabel.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+        titleLabel.textColor = .secondaryLabelColor
+        addSubview(titleLabel)
+
+        valueLabel.frame = NSRect(x: 150, y: 27, width: 50, height: 15)
+        valueLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold)
+        valueLabel.alignment = .right
+        valueLabel.textColor = .labelColor
+        valueLabel.stringValue = "\(initialPercent)%"
+        addSubview(valueLabel)
+
+        slider.frame = NSRect(x: 16, y: 6, width: 184, height: 18)
+        slider.controlSize = .small
+        slider.isContinuous = true
+        slider.target = self
+        slider.action = #selector(sliderChanged(_:))
+        addSubview(slider)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) not supported")
+    }
+
+    func setPercent(_ percent: Int) {
+        let clamped = min(100, max(0, percent))
+        slider.integerValue = clamped
+        valueLabel.stringValue = "\(clamped)%"
+    }
+
+    @objc private func sliderChanged(_ sender: NSSlider) {
+        let val = min(100, max(0, Int(sender.doubleValue.rounded())))
+        valueLabel.stringValue = "\(val)%"
+        onValueChanged?(val)
+    }
+}
+
+// MARK: - Native NSMenu for Settings & Right-Click Menu Bar Quick Menu (v3.0.1)
 @MainActor
 final class SettingsMenuController: NSObject {
     static let shared = SettingsMenuController()
@@ -328,8 +377,41 @@ final class SettingsMenuController: NSObject {
 
             glassStyleItem.submenu = glassStyleMenu
             appearanceMenu.addItem(glassStyleItem)
-            appearanceMenu.addItem(.separator())
         }
+
+        // Glass Frost / Opacity (0% Crystal Clear -> 100% Deep Frosted) — works on macOS 13–26 in both Standard & Lightweight!
+        let currentFrost = GlassFrostSetting.currentPercent
+        let frostItem = NSMenuItem(title: "Glass Frost / Opacity (\(currentFrost)%)", action: nil, keyEquivalent: "")
+        let frostMenu = makeMenu(title: "Glass Frost / Opacity")
+
+        let sliderItem = NSMenuItem()
+        let sliderView = GlassFrostSliderMenuView(initialPercent: currentFrost)
+        sliderItem.view = sliderView
+        frostMenu.addItem(sliderItem)
+        frostMenu.addItem(.separator())
+
+        var presetItems: [NSMenuItem] = []
+        for preset in GlassFrostSetting.presets {
+            let item = NSMenuItem(title: preset.label, action: #selector(setGlassFrost(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = preset.percent
+            item.state = (currentFrost == preset.percent) ? .on : .off
+            frostMenu.addItem(item)
+            presetItems.append(item)
+        }
+
+        sliderView.onValueChanged = { [weak frostItem] val in
+            UserDefaults.standard.set(val, forKey: AppSettingKey.glassFrostLevel)
+            frostItem?.title = "Glass Frost / Opacity (\(val)%)"
+            for item in presetItems {
+                item.state = (item.tag == val) ? .on : .off
+            }
+            NotificationCenter.default.post(name: Notification.Name("GlassFrostChanged"), object: nil)
+        }
+
+        frostItem.submenu = frostMenu
+        appearanceMenu.addItem(frostItem)
+        appearanceMenu.addItem(.separator())
 
         let ultraLightItem = NSMenuItem(title: "Reduce Glass & Blur Effects (60 FPS Lightweight)", action: #selector(toggleUltraLightMode), keyEquivalent: "")
         ultraLightItem.target = self
@@ -525,6 +607,12 @@ final class SettingsMenuController: NSObject {
         NotificationCenter.default.post(name: Notification.Name("GlassStyleChanged"), object: nil)
     }
 
+    @objc private func setGlassFrost(_ sender: NSMenuItem) {
+        let clamped = min(100, max(0, sender.tag))
+        UserDefaults.standard.set(clamped, forKey: AppSettingKey.glassFrostLevel)
+        NotificationCenter.default.post(name: Notification.Name("GlassFrostChanged"), object: nil)
+    }
+
     @objc private func toggleUltraLightMode() {
         let newVal = !AppPerformance.isUltraLightMode
         UserDefaults.standard.set(newVal, forKey: AppSettingKey.ultraLightMode)
@@ -532,7 +620,10 @@ final class SettingsMenuController: NSObject {
         if newVal && !AppCapabilities.supportsAudioTap {
             UserDefaults.standard.set(0, forKey: AppSettingKey.waveformBars)
         }
-        NotificationCenter.default.post(name: Notification.Name("UltraLightModeChanged"), object: nil)
+        // CRITICAL: Defer view hierarchy mode swap until AFTER NSMenu.popUp finishes unwinding!
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: Notification.Name("UltraLightModeChanged"), object: nil)
+        }
     }
 
     @objc private func toggleFocusMode() {
@@ -545,7 +636,7 @@ final class SettingsMenuController: NSObject {
         let ud = UserDefaults.standard
         let current = ud.object(forKey: AppSettingKey.specularEdgeEnabled) != nil ? ud.bool(forKey: AppSettingKey.specularEdgeEnabled) : !AppPerformance.defaultUltraLightMode
         ud.set(!current, forKey: AppSettingKey.specularEdgeEnabled)
-        NotificationCenter.default.post(name: Notification.Name("UltraLightModeChanged"), object: nil)
+        NotificationCenter.default.post(name: Notification.Name("SpecularEdgeChanged"), object: nil)
     }
 
     @objc private func toggleLyrics() {

@@ -18,6 +18,58 @@ private func makeRoundedEffectMaskImage(cornerRadius: CGFloat) -> NSImage {
     return img
 }
 
+// MARK: - Click-Safe macOS 26 Liquid Glass Wrappers
+// Guarantees NSGlassEffectView / NSGlassEffectContainerView internal backdrop subviews
+// can NEVER swallow mouse hit-tests aimed at controls inside contentView (including after mode switches).
+
+@available(macOS 26.0, *)
+@MainActor
+final class ClickSafeGlassEffectView: NSGlassEffectView {
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard !isHidden, alphaValue >= 0.01 else { return nil }
+        let local = convert(point, from: superview)
+        guard bounds.contains(local) else { return nil }
+        if let cv = contentView, !cv.isHidden {
+            let ptInContentSuper = cv.superview === self
+                ? local
+                : (cv.superview.map { convert(local, to: $0) } ?? local)
+            if let hit = cv.hitTest(ptInContentSuper) {
+                return hit
+            }
+        }
+        return super.hitTest(point)
+    }
+}
+
+@available(macOS 26.0, *)
+@MainActor
+final class ClickSafeGlassContainerView: NSGlassEffectContainerView {
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard !isHidden, alphaValue >= 0.01 else { return nil }
+        let local = convert(point, from: superview)
+        guard bounds.contains(local) else { return nil }
+        if let cv = contentView, !cv.isHidden {
+            let ptInContentSuper = cv.superview === self
+                ? local
+                : (cv.superview.map { convert(local, to: $0) } ?? local)
+            if let hit = cv.hitTest(ptInContentSuper) {
+                return hit
+            }
+        }
+        return super.hitTest(point)
+    }
+}
+
+/// Restores frame-based autoresizing after detaching a view from NSGlassEffectView / NSGlassEffectContainerView
+/// (which flips translatesAutoresizingMaskIntoConstraints = false and attaches internal constraints).
+@MainActor
+func restoreFrameBasedHost(_ host: NSView, frame: NSRect) {
+    host.removeConstraints(host.constraints)
+    host.translatesAutoresizingMaskIntoConstraints = true
+    host.autoresizingMask = [.width, .height]
+    host.frame = frame
+}
+
 // MARK: - Glasswork Optical Specular Rim & Inner Bevel (macOS 13–15 ONLY)
 // On macOS 26+, NSGlassEffectView renders Apple's native 3D Liquid Glass rim, so this view is detached.
 // On macOS 13–15, it provides Glasswork's lightweight dual-angle catchlight + real-time Dark/Light Mode adaptation.
@@ -211,17 +263,18 @@ final class GlassworkRimOverlayView: NSView {
 }
 
 // MARK: - Adaptive Native Glass Surface Helper (Buttons, Pills, Modal Cards)
-// On macOS 26+: untinted native NSGlassEffectView (zero double border, matches System Dark/Light Mode).
-// On macOS 13–15: single-pass NSVisualEffectView with real-time Light/Dark adaptive tint & hairline.
+// On macOS 26+: ClickSafeGlassEffectView (zero double border, zero hit-test swallow, matches System Dark/Light + Frost).
+// On macOS 13–15 / Lightweight: single-pass NSVisualEffectView with live Dark/Light & Frost tint.
 
 @MainActor
 final class AdaptiveGlassSurfaceView: NSView {
     private var legacyEffect: NSVisualEffectView?
-    private var liquidGlassView: NSView? // NSGlassEffectView on macOS 26+
+    private var liquidGlassView: NSView? // ClickSafeGlassEffectView on macOS 26+
     private let tintOverlay = CALayer()
     private let specularRim = CAShapeLayer()
     private let contentHost = NSView()
 
+    private var renderedLiquidMode: Bool?
     private var surfaceCornerRadius: CGFloat
     private var legacyTintAlpha: CGFloat
     private var usesClearGlass: Bool
@@ -256,13 +309,15 @@ final class AdaptiveGlassSurfaceView: NSView {
         tintOverlay.frame = bounds
         tintOverlay.cornerRadius = surfaceCornerRadius
         tintOverlay.cornerCurve = .continuous
+        tintOverlay.zPosition = -1
         contentHost.layer?.addSublayer(tintOverlay)
 
         specularRim.fillColor = NSColor.clear.cgColor
         specularRim.lineWidth = 0.75
+        specularRim.zPosition = 50
         contentHost.layer?.addSublayer(specularRim)
 
-        rebuildMaterialSurface()
+        rebuildMaterialSurface(force: true)
     }
 
     func setCornerRadius(_ radius: CGFloat) {
@@ -273,6 +328,9 @@ final class AdaptiveGlassSurfaceView: NSView {
             gv.cornerRadius = radius
         }
         legacyEffect?.layer?.cornerRadius = radius
+        if renderedLiquidMode == false {
+            layer?.cornerRadius = radius
+        }
         needsLayout = true
         layout()
     }
@@ -282,21 +340,45 @@ final class AdaptiveGlassSurfaceView: NSView {
         updateAppearanceColors()
     }
 
-    func rebuildMaterialSurface() {
+    /// Zero-teardown live update for Dark/Light Mode, Frost Level, and Style Preset changes.
+    func refreshTintAndFrost() {
+        if #available(macOS 26.0, *), let gv = liquidGlassView as? NSGlassEffectView {
+            gv.style = usesClearGlass ? .clear : .regular
+        }
+        updateAppearanceColors()
+    }
+
+    func rebuildMaterialSurface(force: Bool = false) {
+        let targetLiquid = HUDDesignTokens.isLiquidGlassActive
+        if !force && renderedLiquidMode == targetLiquid {
+            refreshTintAndFrost()
+            return
+        }
+        renderedLiquidMode = targetLiquid
+
+        // CRITICAL: Detach contentView BEFORE removing NSGlassEffectView so its deferred dealloc
+        // cannot mutate contentHost after reparenting!
+        if #available(macOS 26.0, *), let gv = liquidGlassView as? NSGlassEffectView {
+            gv.contentView = nil
+        }
         liquidGlassView?.removeFromSuperview()
         liquidGlassView = nil
         legacyEffect?.removeFromSuperview()
         legacyEffect = nil
         contentHost.removeFromSuperview()
 
+        // CRITICAL: Restore frame-based layout (NSGlassEffectView flips tAMIC to false!)
+        restoreFrameBasedHost(contentHost, frame: bounds)
+
         let r = surfaceCornerRadius
-        if #available(macOS 26.0, *), HUDDesignTokens.isLiquidGlassActive {
+        if #available(macOS 26.0, *), targetLiquid {
             layer?.masksToBounds = false
-            let gv = NSGlassEffectView(frame: bounds)
+            layer?.cornerRadius = 0
+            let gv = ClickSafeGlassEffectView(frame: bounds)
             gv.autoresizingMask = [.width, .height]
             gv.cornerRadius = r
             gv.style = usesClearGlass ? .clear : .regular
-            gv.tintColor = nil // Pure crystal-clear native macOS 26 glass matching System Dark/Light Mode
+            gv.tintColor = nil
             gv.contentView = contentHost
             addSubview(gv)
             liquidGlassView = gv
@@ -320,22 +402,28 @@ final class AdaptiveGlassSurfaceView: NSView {
 
         updateAppearanceColors()
         needsLayout = true
-        layout()
+        layoutSubtreeIfNeeded()
     }
 
     private func updateAppearanceColors() {
         let isDark = isDarkAppearance
         let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
         let isLiquid = HUDDesignTokens.isLiquidGlassActive
+        let frost = GlassFrostSetting.currentFraction
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         specularRim.contentsScale = scale
 
         if isLiquid {
-            // Native NSGlassEffectView renders its own dynamic rim — only show tint for opaque modals/toast
             if !usesClearGlass && legacyTintAlpha >= 0.45 {
-                let a: CGFloat = isDark ? 0.34 : 0.42
+                // Modals & toast always retain crisp readability floor + respond subtly to frost
+                let base: CGFloat = isDark ? 0.34 : 0.44
+                let a = min(0.76, base + frost * 0.28)
+                tintOverlay.backgroundColor = HUDDesignTokens.adaptiveGlassTint(alpha: a, isDark: isDark).cgColor
+            } else if frost > 0.01 {
+                // Subtle frost tint on floating pills/buttons so they stay harmonious with the main shell
+                let a = frost * (isDark ? 0.26 : 0.28)
                 tintOverlay.backgroundColor = HUDDesignTokens.adaptiveGlassTint(alpha: a, isDark: isDark).cgColor
             } else {
                 tintOverlay.backgroundColor = NSColor.clear.cgColor
@@ -348,7 +436,8 @@ final class AdaptiveGlassSurfaceView: NSView {
                 specularRim.isHidden = true
             }
         } else {
-            let a = isDark ? min(0.84, legacyTintAlpha + 0.14) : min(0.78, legacyTintAlpha + 0.16)
+            let base = isDark ? legacyTintAlpha : (legacyTintAlpha + 0.04)
+            let a = min(0.88, base + frost * 0.32)
             tintOverlay.backgroundColor = HUDDesignTokens.adaptiveGlassTint(alpha: a, isDark: isDark).cgColor
             specularRim.isHidden = false
             if let accent = borderAccentColor {
@@ -385,26 +474,30 @@ final class AdaptiveGlassSurfaceView: NSView {
         CATransaction.setDisableActions(true)
         liquidGlassView?.frame = bounds
         legacyEffect?.frame = bounds
-        contentHost.frame = bounds
-        tintOverlay.frame = bounds
+        // CRITICAL: Only slam contentHost.frame when NOT managed by NSGlassEffectView!
+        if liquidGlassView == nil {
+            contentHost.frame = bounds
+        }
+        tintOverlay.frame = contentHost.bounds
         let r = min(surfaceCornerRadius, min(bounds.width, bounds.height) * 0.5)
-        let inset = bounds.insetBy(dx: 0.5, dy: 0.5)
-        specularRim.frame = bounds
+        let inset = contentHost.bounds.insetBy(dx: 0.5, dy: 0.5)
+        specularRim.frame = contentHost.bounds
         specularRim.path = CGPath(roundedRect: inset, cornerWidth: max(0, r - 0.5), cornerHeight: max(0, r - 0.5), transform: nil)
         CATransaction.commit()
     }
 }
 
-// MARK: - Main HUD Panel Glass Backdrop (Crystal-Clear macOS 26 Liquid Glass + Concentric macOS 13–15 Control Center)
+// MARK: - Main HUD Panel Glass Backdrop (Crystal-Clear macOS 26 Liquid Glass + Adjustable Frost + Concentric macOS 13–15 Control Center)
 
 @MainActor
 final class HUDGlassView: NSView {
     private var legacyVisualEffect: NSVisualEffectView?
-    private var liquidGlassView: NSView? // NSGlassEffectView on macOS 26+
+    private var liquidGlassView: NSView? // ClickSafeGlassEffectView on macOS 26+
     let innerHostView = NSView()
     private let ambientVeilLayer = CALayer()
     private let opticalRimView: GlassworkRimOverlayView
 
+    private var renderedLiquidMode: Bool?
     private weak var embeddedContentView: NSView?
     private var albumAccentColor: NSColor?
 
@@ -438,27 +531,53 @@ final class HUDGlassView: NSView {
         ambientVeilLayer.frame = bounds
         ambientVeilLayer.cornerRadius = activeCornerRadius
         ambientVeilLayer.cornerCurve = .continuous
+        ambientVeilLayer.zPosition = -1
         innerHostView.layer?.addSublayer(ambientVeilLayer)
 
         opticalRimView.frame = bounds
         opticalRimView.autoresizingMask = [.width, .height]
 
-        updateForPerformanceMode()
+        updateForPerformanceMode(force: true)
     }
 
-    /// Embeds HUDContentView inside the proper Liquid Glass contentView hierarchy (Apple macOS 26 z-order contract)
+    /// Embeds HUDContentView inside innerHostView once — stays stably mounted across mode switches!
     public func setEmbeddedContent(_ content: NSView) {
         embeddedContentView?.removeFromSuperview()
         embeddedContentView = content
-        content.frame = bounds
+        content.translatesAutoresizingMaskIntoConstraints = true
         content.autoresizingMask = [.width, .height]
-        attachEmbeddedContent()
+        content.frame = innerHostView.bounds
+        innerHostView.addSubview(content)
+        if opticalRimView.superview === innerHostView {
+            // Keep non-interactive opticalRimView on top of content on macOS 13–15
+            opticalRimView.removeFromSuperview()
+            innerHostView.addSubview(opticalRimView)
+        }
     }
 
-    /// Subtle ambient album hue for macOS 13–15 glass (macOS 26 Liquid Glass stays pure crystal-clear like Control Center)
+    /// Subtle ambient album hue for macOS 13–15 glass (macOS 26 Liquid Glass stays pure Control Center)
     public func updateAlbumAccentColor(_ color: NSColor?) {
         self.albumAccentColor = color
         applyTintColors()
+    }
+
+    /// Zero-teardown live update for Liquid Glass Style (.clear / .regular) & Frost Level (0%–100%).
+    public func applyGlassStyleAndFrost() {
+        let preset = GlassStylePreset.current
+        if #available(macOS 26.0, *), let gv = liquidGlassView as? NSGlassEffectView {
+            gv.style = (preset == .regular) ? .regular : .clear
+        }
+        applyTintColors()
+    }
+
+    /// Zero-teardown live update for Specular Edge Highlight on macOS 13–15.
+    public func applySpecularEdgeSetting() {
+        guard !HUDDesignTokens.isLiquidGlassActive else { return }
+        let isUltraLight = AppPerformance.isUltraLightMode
+        let specularOn = UserDefaults.standard.object(forKey: AppSettingKey.specularEdgeEnabled) == nil
+            ? !AppPerformance.defaultUltraLightMode
+            : UserDefaults.standard.bool(forKey: AppSettingKey.specularEdgeEnabled)
+        opticalRimView.configure(cornerRadius: activeCornerRadius, specularEnabled: specularOn && !isUltraLight)
     }
 
     override func viewDidMoveToWindow() {
@@ -471,18 +590,39 @@ final class HUDGlassView: NSView {
         applyTintColors()
     }
 
-    public func updateForPerformanceMode() {
+    public func updateForPerformanceMode(force: Bool = false) {
         let r = activeCornerRadius
-        innerHostView.layer?.cornerRadius = r
-        ambientVeilLayer.cornerRadius = r
-
+        let targetLiquid = HUDDesignTokens.isLiquidGlassActive
         let isUltraLight = AppPerformance.isUltraLightMode
         let preset = GlassStylePreset.current
         let specularOn = UserDefaults.standard.object(forKey: AppSettingKey.specularEdgeEnabled) == nil
             ? !AppPerformance.defaultUltraLightMode
             : UserDefaults.standard.bool(forKey: AppSettingKey.specularEdgeEnabled)
 
-        embeddedContentView?.removeFromSuperview()
+        innerHostView.layer?.cornerRadius = r
+        ambientVeilLayer.cornerRadius = r
+
+        // Fast path: if Liquid Glass vs VisualEffect mode did NOT change, update style/frost/rim in-place (ZERO reparenting!)
+        if !force && renderedLiquidMode == targetLiquid {
+            if #available(macOS 26.0, *), let gv = liquidGlassView as? NSGlassEffectView {
+                gv.cornerRadius = r
+                gv.style = (preset == .regular) ? .regular : .clear
+            }
+            if !targetLiquid {
+                opticalRimView.configure(cornerRadius: r, specularEnabled: specularOn && !isUltraLight)
+            }
+            applyTintColors()
+            window?.invalidateShadow()
+            return
+        }
+
+        renderedLiquidMode = targetLiquid
+
+        // CRITICAL: Detach contentView BEFORE removing NSGlassEffectView so its deferred dealloc
+        // never mutates innerHostView after reparenting!
+        if #available(macOS 26.0, *), let gv = liquidGlassView as? NSGlassEffectView {
+            gv.contentView = nil
+        }
         opticalRimView.removeFromSuperview()
         innerHostView.removeFromSuperview()
         liquidGlassView?.removeFromSuperview()
@@ -490,10 +630,20 @@ final class HUDGlassView: NSView {
         legacyVisualEffect?.removeFromSuperview()
         legacyVisualEffect = nil
 
-        if #available(macOS 26.0, *), HUDDesignTokens.isLiquidGlassActive {
-            // Pure Crystal-Clear macOS 26 Control Center Liquid Glass (zero fake rim overlay, zero murky tint!)
+        // CRITICAL: Restore frame-based layout on innerHostView (NSGlassEffectView flips tAMIC = false!)
+        // Keep embeddedContentView stably mounted inside innerHostView!
+        restoreFrameBasedHost(innerHostView, frame: bounds)
+        if let content = embeddedContentView {
+            content.translatesAutoresizingMaskIntoConstraints = true
+            content.autoresizingMask = [.width, .height]
+            content.frame = innerHostView.bounds
+        }
+
+        if #available(macOS 26.0, *), targetLiquid {
+            // Pure Crystal-Clear macOS 26 Control Center Liquid Glass (+ optional adjustable frost)
             layer?.masksToBounds = false
-            let gv = NSGlassEffectView(frame: bounds)
+            layer?.cornerRadius = 0
+            let gv = ClickSafeGlassEffectView(frame: bounds)
             gv.autoresizingMask = [.width, .height]
             gv.cornerRadius = r
             gv.style = (preset == .regular) ? .regular : .clear
@@ -520,40 +670,43 @@ final class HUDGlassView: NSView {
             addSubview(ve)
             addSubview(innerHostView)
             legacyVisualEffect = ve
-        }
 
-        attachEmbeddedContent()
-        if !HUDDesignTokens.isLiquidGlassActive {
+            opticalRimView.frame = innerHostView.bounds
             opticalRimView.configure(cornerRadius: r, specularEnabled: specularOn && !isUltraLight)
             innerHostView.addSubview(opticalRimView)
         }
+
         applyTintColors()
         needsLayout = true
-        layout()
+        layoutSubtreeIfNeeded()
         window?.invalidateShadow()
+        window?.invalidateCursorRects(for: self)
     }
 
-    private func attachEmbeddedContent() {
-        if let content = embeddedContentView {
-            content.removeFromSuperview()
-            innerHostView.addSubview(content)
-        }
-    }
-
-    private func applyTintColors() {
+    public func applyTintColors() {
         let isDark = isDarkAppearance
         let isUltraLight = AppPerformance.isUltraLightMode
+        let frost = GlassFrostSetting.currentFraction
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
 
         if #available(macOS 26.0, *), let gv = liquidGlassView as? NSGlassEffectView {
-            // Crystal-clear Control Center Liquid Glass: NO dark charcoal dye, automatically follows System Dark/Light Mode!
-            gv.tintColor = nil
-            ambientVeilLayer.backgroundColor = NSColor.clear.cgColor
+            if frost <= 0.005 {
+                // 0%: Pure Crystal-Clear Tahoe Control Center Liquid Glass (zero tint, zero veil)
+                gv.tintColor = nil
+                ambientVeilLayer.backgroundColor = NSColor.clear.cgColor
+            } else {
+                // Adjustable Frost (1%–100%): smooth adaptive Dark/Light glass frost without dimming content!
+                let tintAlpha = frost * (isDark ? 0.50 : 0.58)
+                let veilAlpha = frost * (isDark ? 0.56 : 0.60)
+                gv.tintColor = HUDDesignTokens.adaptiveGlassTint(alpha: tintAlpha, isDark: isDark)
+                ambientVeilLayer.backgroundColor = HUDDesignTokens.adaptiveGlassTint(alpha: veilAlpha, isDark: isDark).cgColor
+            }
         } else {
-            // macOS 13–15 Control Center adaptive light/dark glass veil
-            let veilAlpha: CGFloat = isUltraLight ? (isDark ? 0.16 : 0.18) : (isDark ? 0.22 : 0.24)
+            // macOS 13–15 Control Center OR Lightweight Mode: smooth adaptive frost veil (0.08 -> 0.84)
+            let baseMin: CGFloat = isUltraLight ? 0.06 : 0.08
+            let veilAlpha = min(0.86, baseMin + frost * (isDark ? 0.74 : 0.76))
             ambientVeilLayer.backgroundColor = HUDDesignTokens.adaptiveGlassTint(
                 alpha: veilAlpha,
                 isDark: isDark,
@@ -570,10 +723,14 @@ final class HUDGlassView: NSView {
         CATransaction.setDisableActions(true)
         liquidGlassView?.frame = bounds
         legacyVisualEffect?.frame = bounds
-        innerHostView.frame = bounds
-        embeddedContentView?.frame = bounds
-        ambientVeilLayer.frame = bounds
-        opticalRimView.frame = bounds
+        // CRITICAL: Only set innerHostView.frame when NOT managed by NSGlassEffectView!
+        if liquidGlassView == nil {
+            innerHostView.frame = bounds
+        }
+        let hostBounds = innerHostView.bounds
+        embeddedContentView?.frame = hostBounds
+        ambientVeilLayer.frame = hostBounds
+        opticalRimView.frame = hostBounds
         CATransaction.commit()
     }
 }
