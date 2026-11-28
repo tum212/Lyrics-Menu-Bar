@@ -258,12 +258,16 @@ struct ITunesSearchResponse {
     results: Vec<ITunesTrackResult>,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct ITunesTrackResult {
     #[serde(rename = "trackName")]
     track_name: Option<String>,
     #[serde(rename = "artistName")]
     artist_name: Option<String>,
+    #[serde(rename = "collectionName")]
+    collection_name: Option<String>,
+    #[serde(rename = "trackTimeMillis")]
+    track_time_millis: Option<u64>,
     #[serde(rename = "artworkUrl100")]
     artwork_url100: Option<String>,
 }
@@ -271,7 +275,19 @@ struct ITunesTrackResult {
 fn clean_track_for_itunes(track: &str) -> String {
     let lower = track.to_lowercase();
     let mut cut = track.len();
-    for needle in ["(feat", "(ft.", "[feat", "- remaster", "(remaster", "(official"] {
+    for needle in [
+        "(feat",
+        "(ft.",
+        "[feat",
+        "[ft.",
+        "- remaster",
+        "(remaster",
+        "(official",
+        "[official",
+        "(explicit",
+        "(clean",
+        "- single",
+    ] {
         if let Some(idx) = lower.find(needle) {
             if idx > 0 && idx < cut {
                 cut = idx;
@@ -289,62 +305,421 @@ fn clean_track_for_itunes(track: &str) -> String {
     }
 }
 
-pub fn fetch_itunes_artwork_bytes(track: &str, artist: &str) -> Option<Vec<u8>> {
+fn clean_album_base(album: &str) -> String {
+    let lower = album.to_lowercase();
+    let mut cut = album.len();
+    for needle in [
+        "(deluxe",
+        "[deluxe",
+        "deluxe edition",
+        "deluxe:",
+        "- single",
+        "- ep",
+        "(explicit",
+        "(clean",
+        "(remaster",
+        "(expanded",
+        "(complete",
+        "(bonus",
+        "(special",
+        "(anniversary",
+        "(apple music",
+    ] {
+        if let Some(idx) = lower.find(needle) {
+            if idx > 0 && idx < cut {
+                cut = idx;
+            }
+        }
+    }
+    while cut > 0 && !album.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    let trimmed = album[..cut]
+        .trim()
+        .trim_end_matches(|c: char| matches!(c, '-' | ':' | '(' | '[' | ' '));
+    if trimmed.is_empty() {
+        album.trim().to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn normalize_tokens(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for ch in s.to_lowercase().chars() {
+        if ch.is_alphanumeric() {
+            cur.push(ch);
+        } else if !cur.is_empty() {
+            out.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
+}
+
+fn split_artist_segments(artist: &str) -> Vec<String> {
+    let normalized = artist
+        .replace(" feat. ", "|")
+        .replace(" Feat. ", "|")
+        .replace(" FEAT. ", "|")
+        .replace(" ft. ", "|")
+        .replace(" Ft. ", "|")
+        .replace(" featuring ", "|")
+        .replace(" with ", "|")
+        .replace(" & ", "|")
+        .replace(" × ", "|")
+        .replace(" x ", "|")
+        .replace(',', "|")
+        .replace(';', "|")
+        .replace('/', "|");
+    let mut segs: Vec<String> = normalized
+        .split('|')
+        .map(crate::lyrics::simplify_for_match)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let full = crate::lyrics::simplify_for_match(artist);
+    if !full.is_empty() && !segs.contains(&full) {
+        segs.insert(0, full);
+    }
+    segs
+}
+
+fn primary_artist_display(artist: &str) -> String {
+    let trimmed = artist.trim();
+    for sep in [" feat.", " Feat.", " ft.", " Ft.", " & ", ",", " × ", " / "] {
+        if let Some(idx) = trimmed.find(sep) {
+            let head = trimmed[..idx].trim();
+            if !head.is_empty() {
+                return head.to_string();
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+fn tokens_prefix_or_exact(shorter: &[String], longer: &[String]) -> bool {
+    if shorter.is_empty() || shorter.len() > longer.len() {
+        return false;
+    }
+    longer.windows(shorter.len()).any(|w| w == shorter)
+}
+
+fn is_valid_image_bytes(bytes: &[u8]) -> bool {
+    if bytes.len() < 64 {
+        return false;
+    }
+    // JPEG, PNG, GIF, WebP, or ISO BMFF (HEIC/AVIF)
+    let is_jpeg = bytes.starts_with(&[0xFF, 0xD8, 0xFF]);
+    let is_png = bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]);
+    let is_gif = bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a");
+    let is_webp = bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP";
+    let is_heif = bytes.len() >= 12 && &bytes[4..8] == b"ftyp";
+    is_jpeg || is_png || is_gif || is_webp || is_heif
+}
+
+fn score_itunes_candidate(
+    item: &ITunesTrackResult,
+    target_track_raw: &str,
+    target_artist_raw: &str,
+    target_album_raw: &str,
+    duration_secs: f64,
+) -> Option<i32> {
+    let item_track_raw = item.track_name.as_deref()?.trim();
+    if item_track_raw.is_empty() || item.artwork_url100.as_deref().unwrap_or("").is_empty() {
+        return None;
+    }
+
+    let target_full_sim = crate::lyrics::simplify_for_match(target_track_raw);
+    let target_clean_raw = clean_track_for_itunes(target_track_raw);
+    let target_clean_sim = crate::lyrics::simplify_for_match(&target_clean_raw);
+    if target_clean_sim.is_empty() {
+        return None;
+    }
+
+    let item_full_sim = crate::lyrics::simplify_for_match(item_track_raw);
+    let item_clean_raw = clean_track_for_itunes(item_track_raw);
+    let item_clean_sim = crate::lyrics::simplify_for_match(&item_clean_raw);
+    if item_clean_sim.is_empty() {
+        return None;
+    }
+
+    let target_tokens = normalize_tokens(&target_clean_raw);
+    let item_tokens = normalize_tokens(&item_clean_raw);
+
+    // 1. Strict Track Name Score (word-boundary aware so "Over" NEVER matches "Cover" or "Lover")
+    let mut score: i32 = if item_full_sim == target_full_sim {
+        130
+    } else if item_clean_sim == target_clean_sim {
+        115
+    } else if !target_tokens.is_empty() && tokens_prefix_or_exact(&target_tokens, &item_tokens) {
+        let extra = item_tokens.len().saturating_sub(target_tokens.len()) as i32;
+        (80 - extra * 12).max(25)
+    } else if !item_tokens.is_empty() && tokens_prefix_or_exact(&item_tokens, &target_tokens) {
+        let extra = target_tokens.len().saturating_sub(item_tokens.len()) as i32;
+        (72 - extra * 12).max(20)
+    } else {
+        // Non-Latin scripts without spaces (e.g. Thai/CJK) can still match via exact cleaned prefix
+        let is_non_latin = target_clean_sim.chars().any(|c| !c.is_ascii());
+        if is_non_latin
+            && target_clean_sim.chars().count() >= 4
+            && (item_clean_sim.starts_with(&target_clean_sim)
+                || target_clean_sim.starts_with(&item_clean_sim))
+        {
+            75
+        } else {
+            return None;
+        }
+    };
+
+    // 2. Strict Artist Score (rejects tribute/cover bands like "Vitamin String Quartet" or "Bird Thongchai")
+    let target_artist_full = crate::lyrics::simplify_for_match(target_artist_raw);
+    if !target_artist_full.is_empty() {
+        let item_artist_raw = item.artist_name.as_deref()?.trim();
+        let item_artist_full = crate::lyrics::simplify_for_match(item_artist_raw);
+        if item_artist_full.is_empty() {
+            return None;
+        }
+        let target_segs = split_artist_segments(target_artist_raw);
+        let item_segs = split_artist_segments(item_artist_raw);
+        let target_primary = target_segs.last().cloned().unwrap_or_default();
+        let item_primary = item_segs.last().cloned().unwrap_or_default();
+
+        if item_artist_full == target_artist_full {
+            score += 130;
+        } else if !target_segs.is_empty() && item_segs.iter().any(|s| target_segs.contains(s)) {
+            if !target_primary.is_empty() && item_primary == target_primary {
+                score += 105;
+            } else {
+                score += 80;
+            }
+        } else {
+            let target_artist_tokens = normalize_tokens(target_artist_raw);
+            let item_artist_tokens = normalize_tokens(item_artist_raw);
+            if target_artist_tokens.len() >= 2
+                && (tokens_prefix_or_exact(&target_artist_tokens, &item_artist_tokens)
+                    || tokens_prefix_or_exact(&item_artist_tokens, &target_artist_tokens))
+            {
+                score += 70;
+            } else {
+                return None;
+            }
+        }
+    }
+
+    // 3. Album / Collection Name Score (distinguishes "Ctrl (Deluxe)", "SOS Deluxe: LANA", "Candydrip" vs Single)
+    let target_album_full = crate::lyrics::simplify_for_match(target_album_raw);
+    let item_album_raw = item.collection_name.as_deref().unwrap_or("").trim();
+    if !target_album_full.is_empty() && !item_album_raw.is_empty() {
+        let item_album_full = crate::lyrics::simplify_for_match(item_album_raw);
+        let target_album_base = crate::lyrics::simplify_for_match(&clean_album_base(target_album_raw));
+        let item_album_base = crate::lyrics::simplify_for_match(&clean_album_base(item_album_raw));
+
+        if item_album_full == target_album_full {
+            score += 110;
+        } else if !target_album_base.is_empty() && item_album_base == target_album_base {
+            score += 60;
+        } else if !target_album_base.is_empty()
+            && target_album_base.chars().count() >= 4
+            && (item_album_base.contains(&target_album_base)
+                || target_album_base.contains(&item_album_base))
+        {
+            score += 35;
+        } else {
+            score -= 15;
+        }
+    }
+
+    // 4. Duration Proximity Score (prefers studio version over 9-minute live arena or sped-up edit)
+    if duration_secs.is_finite() && duration_secs > 10.0 {
+        if let Some(ms) = item.track_time_millis {
+            let cand_secs = (ms as f64) / 1000.0;
+            let diff = (cand_secs - duration_secs).abs();
+            if diff <= 2.5 {
+                score += 30;
+            } else if diff <= 6.0 {
+                score += 15;
+            } else if diff > 35.0 {
+                score -= 40;
+            } else if diff > 15.0 {
+                score -= 15;
+            }
+        }
+    }
+
+    // 5. Anti-Cover / Anti-Karaoke / Anti-Remix Guard (only penalize if user's track/album didn't ask for it!)
+    let target_context = format!(
+        "{} {}",
+        target_track_raw.to_lowercase(),
+        target_album_raw.to_lowercase()
+    );
+    let cand_context = format!(
+        "{} {} {}",
+        item_track_raw.to_lowercase(),
+        item_album_raw.to_lowercase(),
+        item.artist_name.as_deref().unwrap_or("").to_lowercase()
+    );
+
+    const HARD_DERIVATIVES: &[&str] = &[
+        "karaoke",
+        "tribute",
+        "lullaby",
+        "string quartet",
+        "made famous",
+        "originally performed",
+        "piano cover",
+        "piano arrangement",
+        "8-bit",
+        "music box",
+        "ringtone",
+    ];
+    for kw in HARD_DERIVATIVES {
+        if cand_context.contains(kw) && !target_context.contains(kw) {
+            score -= 140;
+        }
+    }
+
+    const SOFT_DERIVATIVES: &[&str] = &[
+        "remix",
+        "jersey club",
+        "sped up",
+        "slowed",
+        "reverb",
+        "acoustic",
+        "instrumental",
+        "live at",
+        "live from",
+        "apple music live",
+        "(live",
+        "cover",
+    ];
+    for kw in SOFT_DERIVATIVES {
+        if cand_context.contains(kw) && !target_context.contains(kw) {
+            score -= 65;
+        }
+    }
+
+    // Require strong net confidence so unrelated covers are never returned
+    let min_threshold = if target_artist_full.is_empty() { 95 } else { 150 };
+    if score >= min_threshold {
+        Some(score)
+    } else {
+        None
+    }
+}
+
+fn select_best_itunes_candidate<'a>(
+    candidates: &'a [ITunesTrackResult],
+    track: &str,
+    artist: &str,
+    album: &str,
+    duration_secs: f64,
+) -> Option<(&'a ITunesTrackResult, i32)> {
+    let mut best: Option<(&'a ITunesTrackResult, i32)> = None;
+    for item in candidates {
+        if let Some(score) = score_itunes_candidate(item, track, artist, album, duration_secs) {
+            if best.is_none_or(|(_, best_score)| score > best_score) {
+                best = Some((item, score));
+            }
+        }
+    }
+    best
+}
+
+fn query_itunes_search(term: &str, limit: usize) -> Vec<ITunesTrackResult> {
+    let encoded = urlencoding::encode(term);
+    let url = format!("https://itunes.apple.com/search?term={encoded}&entity=song&limit={limit}");
+    let Some(json_bytes) = download_url_bytes(&url, 6, "LyricsMenuBar/3.0") else {
+        return Vec::new();
+    };
+    serde_json::from_slice::<ITunesSearchResponse>(&json_bytes)
+        .map(|r| r.results)
+        .unwrap_or_default()
+}
+
+pub fn fetch_itunes_artwork_bytes(
+    track: &str,
+    artist: &str,
+    album: &str,
+    duration_secs: f64,
+) -> Option<Vec<u8>> {
     let cleaned = clean_track_for_itunes(track);
-    let target_artist = crate::lyrics::simplify_for_match(artist);
     let target_track = crate::lyrics::simplify_for_match(&cleaned);
     if target_track.is_empty() {
         return None;
     }
 
-    let query = if artist.trim().is_empty() {
+    let artist_trimmed = artist.trim();
+    let album_trimmed = album.trim();
+
+    let primary_term = if artist_trimmed.is_empty() {
         cleaned.clone()
     } else {
-        format!("{} {}", artist.trim(), cleaned)
+        format!("{artist_trimmed} {cleaned}")
     };
-    let encoded = urlencoding::encode(&query);
-    let url = format!("https://itunes.apple.com/search?term={encoded}&entity=song&limit=8");
-    let json_bytes = download_url_bytes(&url, 6, "LyricsMenuBar/2.0")?;
-    let parsed: ITunesSearchResponse = serde_json::from_slice(&json_bytes).ok()?;
+    let mut candidates = query_itunes_search(&primary_term, 20);
 
-    for item in parsed.results {
-        let Some(item_track_raw) = item.track_name.as_deref() else {
+    // If an album is known and we don't yet have an exact album match, do one targeted album-boosted lookup
+    let has_exact_album_hit = !album_trimmed.is_empty()
+        && select_best_itunes_candidate(&candidates, track, artist_trimmed, album_trimmed, duration_secs)
+            .is_some_and(|(cand, _)| {
+                let ca = crate::lyrics::simplify_for_match(cand.collection_name.as_deref().unwrap_or(""));
+                ca == crate::lyrics::simplify_for_match(album_trimmed)
+            });
+
+    if !album_trimmed.is_empty() && !has_exact_album_hit {
+        let base_alb = clean_album_base(album_trimmed);
+        let alb_term = if artist_trimmed.is_empty() {
+            format!("{cleaned} {base_alb}")
+        } else {
+            format!("{artist_trimmed} {cleaned} {base_alb}")
+        };
+        let extra = query_itunes_search(&alb_term, 10);
+        candidates.extend(extra);
+    }
+
+    // Fallback for multi-artist strings ("Artist A, Artist B" or "Artist A & Artist B") when full string returned nothing
+    if select_best_itunes_candidate(&candidates, track, artist_trimmed, album_trimmed, duration_secs).is_none()
+        && !artist_trimmed.is_empty()
+    {
+        let primary_art = primary_artist_display(artist_trimmed);
+        if primary_art != artist_trimmed {
+            let fallback_term = format!("{primary_art} {cleaned}");
+            candidates.extend(query_itunes_search(&fallback_term, 15));
+        }
+    }
+
+    // Try scored candidates in descending score order in case a CDN thumbnail URL 404s
+    let mut ranked: Vec<(&ITunesTrackResult, i32)> = candidates
+        .iter()
+        .filter_map(|item| {
+            score_itunes_candidate(item, track, artist_trimmed, album_trimmed, duration_secs)
+                .map(|s| (item, s))
+        })
+        .collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1));
+
+    let mut tried_urls: Vec<String> = Vec::new();
+    for (item, _) in ranked.into_iter().take(4) {
+        let Some(art100) = item.artwork_url100.as_deref() else {
             continue;
         };
-        let item_track = crate::lyrics::simplify_for_match(item_track_raw);
-        if item_track.is_empty() {
+        if tried_urls.iter().any(|u| u == art100) {
             continue;
         }
-        let track_match = item_track == target_track
-            || item_track.contains(&target_track)
-            || target_track.contains(&item_track);
-        if !track_match {
-            continue;
-        }
+        tried_urls.push(art100.to_string());
 
-        if !target_artist.is_empty() {
-            let Some(item_artist_raw) = item.artist_name.as_deref() else {
-                continue;
-            };
-            let item_artist = crate::lyrics::simplify_for_match(item_artist_raw);
-            if item_artist.is_empty() {
-                continue;
-            }
-            let artist_match = item_artist == target_artist
-                || item_artist.contains(&target_artist)
-                || target_artist.contains(&item_artist);
-            if !artist_match {
-                continue;
-            }
-        }
-
-        if let Some(art100) = item.artwork_url100.as_deref() {
-            let high_res = art100.replace("100x100bb", "600x600bb");
-            if let Some(bytes) = download_url_bytes(&high_res, 8, "LyricsMenuBar/2.0") {
+        let high_res = art100.replace("100x100bb", "600x600bb");
+        if let Some(bytes) = download_url_bytes(&high_res, 8, "LyricsMenuBar/3.0") {
+            if is_valid_image_bytes(&bytes) {
                 return Some(bytes);
             }
-            if high_res != art100 {
-                if let Some(bytes) = download_url_bytes(art100, 8, "LyricsMenuBar/2.0") {
+        }
+        if high_res != art100 {
+            if let Some(bytes) = download_url_bytes(art100, 8, "LyricsMenuBar/3.0") {
+                if is_valid_image_bytes(&bytes) {
                     return Some(bytes);
                 }
             }
@@ -390,5 +765,63 @@ mod tests {
             sanitize_artwork_url("https://i.scdn.co/image/xyz"),
             Some("https://i.scdn.co/image/xyz".to_string())
         );
+    }
+
+    fn mk_cand(track: &str, artist: &str, album: &str, dur_ms: u64, art: &str) -> ITunesTrackResult {
+        ITunesTrackResult {
+            track_name: Some(track.to_string()),
+            artist_name: Some(artist.to_string()),
+            collection_name: Some(album.to_string()),
+            track_time_millis: Some(dur_ms),
+            artwork_url100: Some(art.to_string()),
+        }
+    }
+
+    #[test]
+    fn test_itunes_scoring_sza_broken_clocks_rejects_tributes_and_remixes() {
+        let cands = vec![
+            mk_cand("Broken Clocks (JERSEY CLUB)", "YOUNGSIMT2R", "Broken Clocks (Jersey Club) - Single", 157728, "art_jersey"),
+            mk_cand("Broken Clocks", "Vitamin String Quartet", "VSQ Performs SZA", 191387, "art_vsq"),
+            mk_cand("Broken Clocks", "Minecraft & Amos Roddy", "Minecraft Soundtrack", 213750, "art_mc"),
+            mk_cand("Broken Clocks", "SZA", "Ctrl", 231261, "art_sza_ctrl"),
+        ];
+        let best = select_best_itunes_candidate(&cands, "Broken Clocks", "SZA", "Ctrl (Deluxe)", 231.0);
+        assert_eq!(best.and_then(|(c, _)| c.artwork_url100.as_deref()), Some("art_sza_ctrl"));
+    }
+
+    #[test]
+    fn test_itunes_scoring_prefers_exact_album_and_duration() {
+        let cands = vec![
+            mk_cand("Over", "Lucky Daye", "Over - Single", 205276, "art_single"),
+            mk_cand("Over", "Lucky Daye", "Candydrip", 207421, "art_candydrip"),
+        ];
+        let best = select_best_itunes_candidate(&cands, "Over", "Lucky Daye", "Candydrip", 207.0);
+        assert_eq!(best.and_then(|(c, _)| c.artwork_url100.as_deref()), Some("art_candydrip"));
+
+        let sza_cands = vec![
+            mk_cand("Kill Bill", "SZA", "SOS", 153947, "art_sos"),
+            mk_cand("Kill Bill (Acoustic)", "SZA", "Kill Bill (Acoustic) - Single", 168609, "art_acoustic"),
+            mk_cand("Kill Bill", "SZA", "SOS Deluxe: LANA", 153947, "art_lana"),
+        ];
+        let best_lana = select_best_itunes_candidate(&sza_cands, "Kill Bill", "SZA", "SOS Deluxe: LANA", 154.0);
+        assert_eq!(best_lana.and_then(|(c, _)| c.artwork_url100.as_deref()), Some("art_lana"));
+    }
+
+    #[test]
+    fn test_itunes_scoring_thai_and_short_title_boundaries() {
+        let thai_cands = vec![
+            mk_cand("ฝนตกไหม (Live At Impact Arena 2023)", "Three Man Down", "Live At Impact Arena 2023", 572375, "art_live"),
+            mk_cand("ฝนตกไหม", "Bird Thongchai", "BIRD 22", 236173, "art_bird"),
+            mk_cand("ฝนตกไหม", "Three Man Down", "This City Won't Be Lonely Anymore", 261250, "art_studio"),
+        ];
+        let best_thai = select_best_itunes_candidate(&thai_cands, "ฝนตกไหม", "Three Man Down", "", 261.0);
+        assert_eq!(best_thai.and_then(|(c, _)| c.artwork_url100.as_deref()), Some("art_studio"));
+
+        // Short title "Over" must NEVER match "Cover" or "Lover"
+        let short_cands = vec![
+            mk_cand("Lover", "Lucky Daye", "Candydrip", 200000, "art_lover"),
+            mk_cand("Cover", "Lucky Daye", "Candydrip", 200000, "art_cover"),
+        ];
+        assert!(select_best_itunes_candidate(&short_cands, "Over", "Lucky Daye", "Candydrip", 200.0).is_none());
     }
 }

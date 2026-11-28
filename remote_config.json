@@ -1,10 +1,10 @@
 {
-  "version": "3.0.2",
-  "build": 72,
+  "version": "3.0.3",
+  "build": 73,
   "release_date": "2026-11-29",
-  "release_notes": "Release v3.0.2 (Build 72) — Lean Performance Overhaul + Simplified Apple-HIG Settings Menu:\n• Truly Lightweight Background Playback: Adaptive VSync drops from 60 FPS to 10 FPS when the HUD is closed and menu bar lyrics are static (~75–85% lower idle-playing CPU/GPU), hides invisible top-right Liquid Glass lenses so WindowServer skips compositing 3 hidden layers, optimizes browser JS media probing, and eases background polling cadence.\n• Clean Flat Settings Menu: Replaced 5 deeply nested submenus with 4 clear top-level sections (Music Source, Display & Lyrics, Glass & Style with instant Frost slider, Visualizer & Haptics with auto Audio Tap management).",
-  "download_url": "https://github.com/tum212/Lyrics-Menu-Bar/releases/download/v3.0.2/LyricsMenuBar-3.0.2.dmg",
-  "download_url_lite": "https://github.com/tum212/Lyrics-Menu-Bar/releases/download/v3.0.2/LyricsMenuBar-3.0.2.dmg",
+  "release_notes": "Release v3.0.3 (Build 73) — Cover Art Accuracy Overhaul (Apple Music, Spotify & YouTube):\n• Apple Music Streaming Cover Fix: Detects macOS Music.app's stale AppleScript artwork bug on streaming tracks (`URL track` / non-downloaded artwork) and resolves the exact Apple Catalog artwork matched by track, artist, album, and duration while preserving instant offline local-file artwork.\n• Smarter Rust iTunes Artwork Scoring: Strict word-boundary track matching, multi-artist segment matching, album/deluxe scoring, duration proximity, and anti-cover/karaoke/remix filtering.\n• Zero Stale Artwork Races: Includes album in ArtworkCache keys, prevents YouTube 16:9 thumbnails from polluting Spotify/Apple Music cache, verifies Spotify track/artist on async URL fetches, upgrades fallback covers when authoritative URLs arrive, and guards against stale YouTube SPA thumbnails.",
+  "download_url": "https://github.com/tum212/Lyrics-Menu-Bar/releases/download/v3.0.3/LyricsMenuBar-3.0.3.dmg",
+  "download_url_lite": "https://github.com/tum212/Lyrics-Menu-Bar/releases/download/v3.0.3/LyricsMenuBar-3.0.3.dmg",
   "mandatory": false,
   "lyrics_endpoints": {
     "lrclib_search": "https://lrclib.net/api/search",

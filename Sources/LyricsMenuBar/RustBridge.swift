@@ -282,27 +282,35 @@ public final class ArtworkCache {
         if track.id.hasPrefix("yt:") { return track.id }
         let nameKey = track.name.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
         let artistKey = track.artist.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
-        return "\(track.sourceID)|\(nameKey)|\(artistKey)"
+        let albumKey = track.album.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        return "\(track.sourceID)|\(nameKey)|\(artistKey)|\(albumKey)"
     }
 
-    public static func normalizeKey(name: String, artist: String) -> String {
+    public static func normalizeKey(name: String, artist: String, album: String) -> String {
         let nameKey = name.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
         let artistKey = artist.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
-        return "\(nameKey)|\(artistKey)"
+        let albumKey = album.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        return "\(nameKey)|\(artistKey)|\(albumKey)"
     }
 
     public func storeImage(_ image: NSImage, for track: TrackModel) {
         let primary = Self.cacheKey(for: track)
         setImage(image, forKey: primary)
-        let normalized = Self.normalizeKey(name: track.name, artist: track.artist)
-        if normalized != primary && !track.name.isEmpty {
-            setImage(image, forKey: normalized)
+        // Never pollute cross-source cache with YouTube 16:9 thumbnails or empty-artist tracks
+        if !track.id.hasPrefix("yt:") && !track.name.isEmpty && !track.artist.isEmpty {
+            let normalized = Self.normalizeKey(name: track.name, artist: track.artist, album: track.album)
+            if normalized != primary {
+                setImage(image, forKey: normalized)
+            }
         }
     }
 
     public func findImage(for track: TrackModel) -> NSImage? {
-        image(forKey: Self.cacheKey(for: track))
-            ?? image(forKey: Self.normalizeKey(name: track.name, artist: track.artist))
+        if let exact = image(forKey: Self.cacheKey(for: track)) {
+            return exact
+        }
+        guard !track.id.hasPrefix("yt:"), !track.artist.isEmpty else { return nil }
+        return image(forKey: Self.normalizeKey(name: track.name, artist: track.artist, album: track.album))
     }
 }
 
@@ -449,7 +457,7 @@ public final class LyricsCoreEngine {
     }
 
     public var currentVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.0.2"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.0.3"
     }
     public var currentBuild: Int {
         Int(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "0") ?? 0
@@ -468,6 +476,7 @@ public final class LyricsCoreEngine {
     private var artworkGeneration: Int = 0
     private var artworkTask: Task<Void, Never>?
     private var inFlightArtworkKey: String?
+    private var artworkIsAuthoritative: Bool = false
     private let retryIntervals: [UInt64] = [300_000_000, 800_000_000, 1_500_000_000]
     private var isManualUpdateCheck = false
     private var downloadTransferID: UInt = 0
@@ -668,22 +677,26 @@ public final class LyricsCoreEngine {
             lyrics_core_playback_set_lyrics_offset(coreHandle, savedOffset)
 
             self.inFlightArtworkKey = nil
+            self.artworkIsAuthoritative = false
             if let cached = ArtworkCache.shared.findImage(for: updatedTrack) {
                 ArtworkCache.shared.storeImage(cached, for: updatedTrack)
                 self.artworkTask?.cancel()
                 self.artworkGeneration += 1
                 self.artworkImage = cached
+                self.artworkIsAuthoritative = (updatedTrack.artworkURL != nil || updatedTrack.artworkData != nil)
                 self.artworkRevision += 1
             } else {
                 self.artworkImage = nil
                 self.artworkRevision += 1
-                self.loadArtwork(for: updatedTrack, force: true)
+                self.loadArtwork(for: updatedTrack, force: true, bypassCache: false)
             }
             self.fetchLyrics(for: updatedTrack)
             NotificationCenter.default.post(name: Self.lyricsOffsetDidChangeNotification, object: self)
             NotificationCenter.default.post(name: Self.trackDidChangeNotification, object: self)
-        } else if (delta.artwork_url_changed || hasNewEmbeddedArtwork) && self.artworkImage == nil {
-            self.loadArtwork(for: updatedTrack, force: true)
+        } else if delta.artwork_url_changed || hasNewEmbeddedArtwork {
+            // Upgrade artwork whenever a new authoritative URL/embedded image/album arrives (even if a fallback was shown)
+            let shouldBypass = (delta.artwork_url_changed || hasNewEmbeddedArtwork || !self.artworkIsAuthoritative)
+            self.loadArtwork(for: updatedTrack, force: true, bypassCache: shouldBypass)
         }
 
         if capsChanged {
@@ -706,6 +719,7 @@ public final class LyricsCoreEngine {
             self.artworkTask?.cancel()
             self.artworkTask = nil
             self.inFlightArtworkKey = nil
+            self.artworkIsAuthoritative = false
             self.artworkGeneration += 1
             self.artworkImage = nil
             self.artworkRevision += 1
@@ -715,12 +729,19 @@ public final class LyricsCoreEngine {
         }
     }
 
-    public func setArtworkURLIfMissing(_ urlString: String, expectedTrackName: String) {
+    public func setArtworkURLIfMissing(
+        _ urlString: String,
+        expectedTrackName: String,
+        expectedArtist: String? = nil,
+        expectedSourceID: String? = nil
+    ) {
         guard !urlString.isEmpty, let cur = currentTrack, cur.name == expectedTrackName else { return }
-        if cur.artworkURL == nil || artworkImage == nil {
+        if let expArtist = expectedArtist, cur.artist != expArtist { return }
+        if let expSrc = expectedSourceID, cur.sourceID != expSrc { return }
+        if cur.artworkURL != urlString || artworkImage == nil || !artworkIsAuthoritative {
             self.currentTrack?.artworkURL = urlString
             if let updated = self.currentTrack {
-                self.loadArtwork(for: updated, force: true)
+                self.loadArtwork(for: updated, force: true, bypassCache: true)
             }
         }
     }
@@ -782,10 +803,10 @@ public final class LyricsCoreEngine {
 
     // MARK: - Artwork Loading via Rust Transport + CGImageSource Compact Decode
 
-    private func loadArtwork(for track: TrackModel, force: Bool) {
+    private func loadArtwork(for track: TrackModel, force: Bool, bypassCache: Bool = false) {
         let trackArtKey = ArtworkCache.cacheKey(for: track)
 
-        if let cached = ArtworkCache.shared.findImage(for: track) {
+        if !bypassCache, let cached = ArtworkCache.shared.findImage(for: track) {
             if self.artworkImage !== cached {
                 self.artworkImage = cached
                 self.artworkRevision += 1
@@ -818,16 +839,49 @@ public final class LyricsCoreEngine {
             for attempt in 0..<maxAttempts {
                 if Task.isCancelled { return }
 
-                let rawData: Data? = await Task.detached(priority: .userInitiated) {
+                let fetched: (data: Data, authoritative: Bool)? = await Task.detached(priority: .userInitiated) {
                     if let embedded = track.artworkData, embedded.count > 64 {
-                        return embedded
+                        return (embedded, true)
+                    }
+
+                    // Helper to fetch album- & duration-scored catalog cover art via Rust iTunes Search
+                    func fetchITunesCatalogArt() -> Data? {
+                        guard !track.name.isEmpty else { return nil }
+                        let buf = track.name.withCString { tPtr in
+                            track.artist.withCString { aPtr in
+                                track.album.withCString { alPtr in
+                                    lyrics_core_fetch_itunes_artwork(tPtr, aPtr, alPtr, track.duration)
+                                }
+                            }
+                        }
+                        if let ptr = buf.data, buf.len > 0 {
+                            let data = Data(bytes: ptr, count: buf.len)
+                            lyrics_core_free_bytes(buf)
+                            return data
+                        }
+                        return nil
                     }
 
                     if track.sourceID == "com.apple.Music" {
-                        let result = MusicIPCBridge.fetchAppleMusicArtworkData(expectedID: track.id)
-                        if let data = result.data {
-                            return data
+                        let result = MusicIPCBridge.fetchAppleMusicArtworkData(
+                            expectedID: track.id,
+                            expectedName: track.name
+                        )
+                        // Local library files & downloaded artwork are 100% authentic and work offline
+                        if result.isReliableLocalArtwork, let localData = result.data {
+                            return (localData, true)
                         }
+                        // Apple Music Streaming (`URL track` + `downloaded = false`):
+                        // Music.app AppleScript frequently serves stale artwork from a previous track!
+                        // Prefer Apple's iTunes Catalog API (matched on track + artist + album + duration) first.
+                        if let catalogData = fetchITunesCatalogArt() {
+                            return (catalogData, true)
+                        }
+                        // Offline / uncataloged fallback only
+                        if let fallbackData = result.data {
+                            return (fallbackData, false)
+                        }
+                        return nil
                     }
 
                     if let rawURL = track.artworkURL, !rawURL.isEmpty {
@@ -839,32 +893,31 @@ public final class LyricsCoreEngine {
                             if let ptr = buf.data, buf.len > 0 {
                                 let data = Data(bytes: ptr, count: buf.len)
                                 lyrics_core_free_bytes(buf)
-                                return data
+                                return (data, true)
                             }
                         }
                     }
 
-                    if !track.name.isEmpty {
-                        let buf = track.name.withCString { tPtr in
-                            track.artist.withCString { aPtr in
-                                lyrics_core_fetch_itunes_artwork(tPtr, aPtr)
-                            }
-                        }
-                        if let ptr = buf.data, buf.len > 0 {
-                            let data = Data(bytes: ptr, count: buf.len)
-                            lyrics_core_free_bytes(buf)
-                            return data
-                        }
+                    if let catalogData = fetchITunesCatalogArt() {
+                        return (catalogData, false)
                     }
                     return nil
                 }.value
 
                 guard !Task.isCancelled, self.artworkGeneration == myGen else { return }
-                guard let cur = self.currentTrack, cur.name == track.name else { return }
+                guard let cur = self.currentTrack,
+                      cur.name == track.name,
+                      cur.artist == track.artist,
+                      cur.sourceID == track.sourceID,
+                      (!track.id.hasPrefix("yt:") || cur.id == track.id) else {
+                    return
+                }
 
-                if let loadedImage = rawData.flatMap({ ColorExtractor.decodeCompactImage(from: $0, maxDimension: maxDim) }) {
+                if let fetched,
+                   let loadedImage = ColorExtractor.decodeCompactImage(from: fetched.data, maxDimension: maxDim) {
                     ArtworkCache.shared.storeImage(loadedImage, for: track)
                     self.artworkImage = loadedImage
+                    self.artworkIsAuthoritative = fetched.authoritative
                     self.artworkRevision += 1
                     NotificationCenter.default.post(name: Self.artworkDidChangeNotification, object: self)
                     return

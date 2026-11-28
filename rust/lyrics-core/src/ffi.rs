@@ -838,11 +838,14 @@ pub extern "C" fn lyrics_core_download_bytes(
 pub extern "C" fn lyrics_core_fetch_itunes_artwork(
     track: *const c_char,
     artist: *const c_char,
+    album: *const c_char,
+    duration_secs: f64,
 ) -> CFfiByteBuffer {
     catch_unwind(AssertUnwindSafe(|| {
         let t = unsafe { cstr_to_string(track) };
         let a = unsafe { cstr_to_string(artist) };
-        fetch_itunes_artwork_bytes(&t, &a)
+        let al = unsafe { cstr_to_string(album) };
+        fetch_itunes_artwork_bytes(&t, &a, &al, duration_secs)
             .map(vec_to_ffi_bytes)
             .unwrap_or(CFfiByteBuffer {
                 data: ptr::null_mut(),

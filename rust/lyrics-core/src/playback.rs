@@ -203,9 +203,20 @@ impl PlaybackEngine {
                 }
             }
         }
+        let album_changed = match &self.current_track {
+            Some(cur) => {
+                !cur.album.trim().is_empty()
+                    && !merged.album.trim().is_empty()
+                    && cur.album.trim().to_lowercase() != merged.album.trim().to_lowercase()
+            }
+            None => false,
+        };
         let artwork_url_changed = match &self.current_track {
             None => !merged.artwork_url.is_empty(),
-            Some(cur) => !merged.artwork_url.is_empty() && cur.artwork_url != merged.artwork_url,
+            Some(cur) => {
+                album_changed
+                    || (!merged.artwork_url.is_empty() && cur.artwork_url != merged.artwork_url)
+            }
         };
 
         let play_state_changed = self.is_playing != is_playing;

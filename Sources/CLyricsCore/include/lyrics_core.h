@@ -189,7 +189,12 @@ CFfiWaveformTheme lyrics_core_extract_waveform_theme_rgba(
 );
 char *lyrics_core_sanitize_artwork_url(const char *url);
 CFfiByteBuffer lyrics_core_download_bytes(const char *url, uint64_t timeout_secs);
-CFfiByteBuffer lyrics_core_fetch_itunes_artwork(const char *track, const char *artist);
+CFfiByteBuffer lyrics_core_fetch_itunes_artwork(
+    const char *track,
+    const char *artist,
+    const char *album,
+    double duration_secs
+);
 
 // Remote Config & OTA Updater
 bool lyrics_core_is_version_greater(const char *remote, const char *local);

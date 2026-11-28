@@ -552,11 +552,35 @@ private final class OSAScriptExecutor: @unchecked Sendable {
         if(parts.length===3) return parts[0]*3600+parts[1]*60+parts[2];
         return -1;
       }
+      function pickBestArtwork(list){
+        if(!list||!list.length) return '';
+        var best='', bestScore=-1;
+        for(var i=0;i<list.length;i++){
+          var it=list[i];
+          var src=(it&&typeof it.src==='string')?it.src.trim():'';
+          var low=src.toLowerCase();
+          if(low.indexOf('https://')!==0&&low.indexOf('http://')!==0) continue;
+          var score=1;
+          if(it.sizes&&typeof it.sizes==='string'){
+            var sp=it.sizes.toLowerCase().split('x');
+            if(sp.length===2){
+              var w=parseInt(sp[0],10), h=parseInt(sp[1],10);
+              if(isFinite(w)&&isFinite(h)&&w>0&&h>0){
+                var sq=(Math.abs(w-h)<=Math.max(w,h)*0.12)?1.35:1.0;
+                score=w*h*sq;
+              }
+            }
+          } else {
+            score=10+i;
+          }
+          if(score>=bestScore){bestScore=score; best=src;}
+        }
+        return best;
+      }
       var host=location.hostname.toLowerCase();
       var ms=navigator.mediaSession&&navigator.mediaSession.metadata;
       var t=ms&&ms.title?ms.title:'', a=ms&&ms.artist?ms.artist:'', al=ms&&ms.album?ms.album:'';
-      var art='';
-      if(ms&&ms.artwork&&ms.artwork.length){art=ms.artwork[ms.artwork.length-1].src||'';}
+      var art=ms&&ms.artwork?pickBestArtwork(ms.artwork):'';
       var p=-1, d=0, r=1, pa=true, mu=false, ad=false, lv=false, tr=false, hm=false, cs=false, nm=false;
 
       if(host.indexOf('youtube.com')!==-1){
@@ -596,6 +620,9 @@ private final class OSAScriptExecutor: @unchecked Sendable {
             var item=mk.nowPlayingItem;
             if(item&&item.attributes){
               t=item.attributes.name||t; a=item.attributes.artistName||a; al=item.attributes.albumName||al;
+              if(item.attributes.artwork&&typeof item.attributes.artwork.url==='string'){
+                art=item.attributes.artwork.url.split('{w}').join('600').split('{h}').join('600');
+              }
             }
           }
         }catch(e){}
@@ -874,18 +901,27 @@ private final class OSAScriptExecutor: @unchecked Sendable {
         var caps: PlayerCapabilities = observedJSBlocked ? .approxBrowserNoJS : .approxWindowOnly
 
         let videoID = WebMusicDomainParser.extractYouTubeVideoID(from: tab.url)
-        let jsAlreadyComplete = (js.map { !$0.title.isEmpty && !$0.artist.isEmpty && !$0.artworkURL.isEmpty } ?? false)
+        // Guard against stale YouTube SPA mediaSession.artwork still pointing to the previous video's thumbnail
+        var validJSArtwork = js?.artworkURL ?? ""
+        if let vid = videoID, !validJSArtwork.isEmpty,
+           validJSArtwork.contains("ytimg.com/vi/") && !validJSArtwork.contains("/vi/\(vid)/") {
+            validJSArtwork = ""
+        }
+        let jsAlreadyComplete = (js.map { !$0.title.isEmpty && !$0.artist.isEmpty && !validJSArtwork.isEmpty } ?? false)
         if let videoID, !jsAlreadyComplete, let oembed = YouTubeOEmbedResolver.shared.resolveSync(videoID: videoID) {
             if !oembed.title.isEmpty { finalTrack = oembed.title }
             if !oembed.artist.isEmpty { finalArtist = oembed.artist }
             if let art = oembed.artworkURL { artworkURL = art }
+        }
+        if let videoID, artworkURL == nil && validJSArtwork.isEmpty {
+            artworkURL = "https://i.ytimg.com/vi/\(videoID)/hqdefault.jpg"
         }
 
         if let js {
             if !js.title.isEmpty { finalTrack = WebMusicDomainParser.cleanTrackDecorators(js.title) }
             if !js.artist.isEmpty { finalArtist = WebMusicDomainParser.cleanArtistDecorators(js.artist) }
             if !js.album.isEmpty { finalAlbum = js.album }
-            if !js.artworkURL.isEmpty { artworkURL = js.artworkURL }
+            if !validJSArtwork.isEmpty { artworkURL = validJSArtwork }
             if js.duration > 0 { duration = js.duration }
             if js.playbackRate > 0 { playbackRate = js.playbackRate }
             if js.hasMediaElement && js.position >= 0 {
@@ -1589,7 +1625,10 @@ public final class MusicIPCBridge: NSObject {
         guard !name.isEmpty else { return }
 
         let engine = LyricsCoreEngine.shared
-        let existingArtwork = (engine.currentTrack?.name == name && engine.currentTrack?.artist == artist)
+        let existingArtwork = (engine.currentTrack?.sourceID == "com.spotify.client"
+            && engine.currentTrack?.name == name
+            && engine.currentTrack?.artist == artist
+            && engine.currentTrack?.album == album)
             ? engine.currentTrack?.artworkURL
             : nil
         let track = TrackModel(
@@ -1611,11 +1650,32 @@ public final class MusicIPCBridge: NSObject {
         ensurePollingInterval(isPlaying: newIsPlaying, isBrowserActive: false)
 
         if existingArtwork == nil {
+            let expectedName = name
+            let expectedArtist = artist
             Task {
-                let script = "tell application id \"com.spotify.client\" to get artwork url of current track"
-                if let out = await OSAScriptExecutor.shared.executeAsync(key: "spotify_art_url", source: script, bundleID: "com.spotify.client"),
-                   let urlStr = out.stringValue, !urlStr.isEmpty {
-                    LyricsCoreEngine.shared.setArtworkURLIfMissing(urlStr, expectedTrackName: name)
+                let script = """
+                tell application id "com.spotify.client"
+                    try
+                        set t to current track
+                        return {name of t, artist of t, artwork url of t}
+                    on error
+                        return {"", "", ""}
+                    end try
+                end tell
+                """
+                if let out = await OSAScriptExecutor.shared.executeAsync(key: "spotify_art_meta", source: script, bundleID: "com.spotify.client"),
+                   out.numberOfItems >= 3 {
+                    let curName = out.atIndex(1)?.stringValue ?? ""
+                    let curArtist = out.atIndex(2)?.stringValue ?? ""
+                    let urlStr = out.atIndex(3)?.stringValue ?? ""
+                    if !urlStr.isEmpty && curName == expectedName && curArtist == expectedArtist {
+                        LyricsCoreEngine.shared.setArtworkURLIfMissing(
+                            urlStr,
+                            expectedTrackName: expectedName,
+                            expectedArtist: expectedArtist,
+                            expectedSourceID: "com.spotify.client"
+                        )
+                    }
                 }
             }
         }
@@ -2007,44 +2067,66 @@ public final class MusicIPCBridge: NSObject {
 
     // MARK: - Apple Music Native Artwork (Runs on Serial OSA Executor!)
 
-    nonisolated public static func fetchAppleMusicArtworkData(expectedID: String) -> (persistentID: String, data: Data?) {
+    /// Fetches Apple Music's embedded artwork along with whether it comes from a reliable local/downloaded track.
+    /// IMPORTANT: On macOS Music.app, streaming catalog tracks (`class = URL track`, `downloaded = false`)
+    /// notoriously return stale/mismatched `artwork 1` bytes via AppleScript while Music.app's UI shows the
+    /// real catalog cover. Callers should prefer iTunes Search catalog artwork when `isReliableLocalArtwork == false`
+    /// and only fall back to these bytes if offline / uncataloged.
+    nonisolated public static func fetchAppleMusicArtworkData(
+        expectedID: String,
+        expectedName: String = ""
+    ) -> (persistentID: String, data: Data?, isReliableLocalArtwork: Bool) {
         let escapedID = expectedID.hasPrefix("apple:") ? "" : expectedID.replacingOccurrences(of: "\"", with: "\\\"")
+        let escapedName = expectedName.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
         let script = """
         tell application id "com.apple.Music"
             if it is running then
                 try
                     set aTrack to current track
                     set curId to persistent ID of aTrack
-                    if "\(escapedID)" is "" or curId is equal to "\(escapedID)" then
+                    set curName to name of aTrack
+                    set idOk to ("\(escapedID)" is "" or curId is equal to "\(escapedID)")
+                    set nameOk to ("\(escapedName)" is "" or curName is equal to "\(escapedName)")
+                    if idOk and nameOk then
+                        set trackClass to ""
                         try
-                            return {curId, raw data of artwork 1 of aTrack}
+                            set trackClass to (class of aTrack as string)
+                        end try
+                        set isDownloaded to false
+                        try
+                            set isDownloaded to (downloaded of artwork 1 of aTrack)
+                        end try
+                        try
+                            return {curId, trackClass, isDownloaded, raw data of artwork 1 of aTrack}
                         on error
-                            return {curId, data of artwork 1 of aTrack}
+                            return {curId, trackClass, isDownloaded, data of artwork 1 of aTrack}
                         end try
                     else
-                        return {curId, ""}
+                        return {curId, "", false, ""}
                     end if
                 on error
-                    return {"", ""}
+                    return {"", "", false, ""}
                 end try
             else
-                return {"", ""}
+                return {"", "", false, ""}
             end if
         end tell
         """
         guard let desc = OSAScriptExecutor.shared.executeSync(source: script, bundleID: "com.apple.Music") else {
-            return ("", nil)
+            return ("", nil, false)
         }
-        if desc.numberOfItems >= 2 {
+        if desc.numberOfItems >= 4 {
             let curId = desc.atIndex(1)?.stringValue ?? ""
-            if let data = desc.atIndex(2)?.data, data.count > 64 {
-                return (curId, data)
+            let trackClass = (desc.atIndex(2)?.stringValue ?? "").lowercased()
+            let isDownloaded = desc.atIndex(3)?.booleanValue ?? false
+            // Trust AppleScript artwork directly ONLY for local file tracks or explicitly downloaded artwork
+            let isReliableLocal = trackClass.contains("file track") || isDownloaded
+            if let data = desc.atIndex(4)?.data, data.count > 64 {
+                return (curId, data, isReliableLocal)
             }
-            return (curId, nil)
-        } else if desc.data.count > 64 {
-            return (expectedID, desc.data)
+            return (curId, nil, isReliableLocal)
         }
-        return ("", nil)
+        return ("", nil, false)
     }
 
     // MARK: - Targeted Browser JS Actions
