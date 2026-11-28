@@ -686,7 +686,7 @@ private final class HUDBrowserSyncOverlay: NSView {
     private let cardTintLayer = CALayer()
     private let cardBorderLayer = CAShapeLayer()
     private let titleLabel = NSTextField(labelWithString: "Enable Full Sync")
-    private let subtitleLabel = NSTextField(labelWithString: "Unlock exact progress bar, click-to-seek & live lyrics sync.")
+    private let subtitleLabel = NSTextField(labelWithString: "Pinned until enabled — auto-detects as soon as you tick the box.")
     private let stepsLabel = NSTextField(wrappingLabelWithString: "")
     private let hintLabel = NSTextField(labelWithString: "")
     private let statusLabel = NSTextField(labelWithString: "")
@@ -695,6 +695,9 @@ private final class HUDBrowserSyncOverlay: NSView {
     private let recheckBtn = NSButton(title: "Re-check", target: nil, action: nil)
 
     private var targetBundleID: String = "com.apple.Safari"
+    private var autoCheckTimer: Timer?
+    private var isChecking: Bool = false
+    private var isUnlocked: Bool = false
     var onDismiss: (() -> Void)?
     var onOpenBrowser: (() -> Void)?
     var onSyncUnlocked: (() -> Void)?
@@ -708,14 +711,24 @@ private final class HUDBrowserSyncOverlay: NSView {
         fatalError("init(coder:) not supported")
     }
 
+    func stopAutoCheck() {
+        autoCheckTimer?.invalidate()
+        autoCheckTimer = nil
+    }
+
+    override func removeFromSuperview() {
+        stopAutoCheck()
+        super.removeFromSuperview()
+    }
+
     private func setup() {
         wantsLayer = true
-        layer?.backgroundColor = NSColor.black.withAlphaComponent(0.42).cgColor
+        layer?.backgroundColor = NSColor.black.withAlphaComponent(0.45).cgColor
         layer?.cornerRadius = 26
         layer?.cornerCurve = .continuous
 
-        let cardW: CGFloat = 424
-        let cardH: CGFloat = 204
+        let cardW: CGFloat = 448
+        let cardH: CGFloat = 214
         let cardFrame = NSRect(x: (bounds.width - cardW) / 2.0, y: (bounds.height - cardH) / 2.0, width: cardW, height: cardH)
 
         cardEffect.frame = cardFrame
@@ -728,7 +741,7 @@ private final class HUDBrowserSyncOverlay: NSView {
         cardEffect.layer?.masksToBounds = true
 
         cardTintLayer.frame = cardEffect.bounds
-        cardTintLayer.backgroundColor = NSColor(white: 0.10, alpha: 0.84).cgColor
+        cardTintLayer.backgroundColor = NSColor(white: 0.09, alpha: 0.88).cgColor
         cardEffect.layer?.addSublayer(cardTintLayer)
 
         cardBorderLayer.frame = cardEffect.bounds
@@ -740,17 +753,17 @@ private final class HUDBrowserSyncOverlay: NSView {
         cardEffect.layer?.addSublayer(cardBorderLayer)
         addSubview(cardEffect)
 
-        titleLabel.frame = NSRect(x: 18, y: cardH - 34, width: 350, height: 19)
+        titleLabel.frame = NSRect(x: 16, y: cardH - 30, width: 380, height: 18)
         titleLabel.font = NSFont.systemFont(ofSize: 13.5, weight: .bold)
         titleLabel.textColor = .white
         cardEffect.addSubview(titleLabel)
 
-        subtitleLabel.frame = NSRect(x: 18, y: cardH - 52, width: 376, height: 15)
-        subtitleLabel.font = NSFont.systemFont(ofSize: 11)
+        subtitleLabel.frame = NSRect(x: 16, y: cardH - 47, width: 400, height: 14)
+        subtitleLabel.font = NSFont.systemFont(ofSize: 10.5)
         subtitleLabel.textColor = NSColor.white.withAlphaComponent(0.72)
         cardEffect.addSubview(subtitleLabel)
 
-        let closeBtn = NSButton(frame: NSRect(x: cardW - 34, y: cardH - 34, width: 20, height: 20))
+        let closeBtn = NSButton(frame: NSRect(x: cardW - 32, y: cardH - 30, width: 20, height: 20))
         closeBtn.isBordered = false
         closeBtn.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: "Close")
         closeBtn.contentTintColor = NSColor.white.withAlphaComponent(0.75)
@@ -758,43 +771,43 @@ private final class HUDBrowserSyncOverlay: NSView {
         closeBtn.action = #selector(laterTapped)
         cardEffect.addSubview(closeBtn)
 
-        let box = NSView(frame: NSRect(x: 18, y: 60, width: cardW - 36, height: 82))
+        let box = NSView(frame: NSRect(x: 16, y: 58, width: cardW - 32, height: 98))
         box.wantsLayer = true
-        box.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.30).cgColor
+        box.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.32).cgColor
         box.layer?.cornerRadius = 10
         box.layer?.borderWidth = 0.5
-        box.layer?.borderColor = NSColor.white.withAlphaComponent(0.12).cgColor
+        box.layer?.borderColor = NSColor.white.withAlphaComponent(0.14).cgColor
 
-        stepsLabel.frame = NSRect(x: 12, y: 28, width: box.bounds.width - 24, height: 46)
-        stepsLabel.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
-        stepsLabel.textColor = NSColor.white.withAlphaComponent(0.95)
+        stepsLabel.frame = NSRect(x: 11, y: 24, width: box.bounds.width - 22, height: 66)
+        stepsLabel.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        stepsLabel.textColor = NSColor.white.withAlphaComponent(0.96)
         box.addSubview(stepsLabel)
 
-        hintLabel.frame = NSRect(x: 12, y: 8, width: box.bounds.width - 24, height: 16)
-        hintLabel.font = NSFont.systemFont(ofSize: 10)
-        hintLabel.textColor = NSColor(calibratedRed: 0.55, green: 0.82, blue: 1.0, alpha: 0.90)
+        hintLabel.frame = NSRect(x: 11, y: 6, width: box.bounds.width - 22, height: 15)
+        hintLabel.font = NSFont.systemFont(ofSize: 10, weight: .medium)
+        hintLabel.textColor = NSColor(calibratedRed: 0.48, green: 0.82, blue: 1.0, alpha: 0.95)
         box.addSubview(hintLabel)
         cardEffect.addSubview(box)
 
-        statusLabel.frame = NSRect(x: 18, y: 42, width: cardW - 36, height: 15)
+        statusLabel.frame = NSRect(x: 16, y: 40, width: cardW - 32, height: 15)
         statusLabel.font = NSFont.systemFont(ofSize: 10.5, weight: .medium)
         statusLabel.textColor = NSColor(calibratedRed: 1.0, green: 0.72, blue: 0.35, alpha: 1.0)
         statusLabel.isHidden = true
         cardEffect.addSubview(statusLabel)
 
-        laterBtn.frame = NSRect(x: 18, y: 12, width: 72, height: 26)
+        laterBtn.frame = NSRect(x: 16, y: 10, width: 70, height: 26)
         laterBtn.bezelStyle = .rounded
         laterBtn.target = self
         laterBtn.action = #selector(laterTapped)
         cardEffect.addSubview(laterBtn)
 
-        openBrowserBtn.frame = NSRect(x: cardW - 216, y: 12, width: 108, height: 26)
+        openBrowserBtn.frame = NSRect(x: cardW - 216, y: 10, width: 110, height: 26)
         openBrowserBtn.bezelStyle = .rounded
         openBrowserBtn.target = self
         openBrowserBtn.action = #selector(openBrowserTapped)
         cardEffect.addSubview(openBrowserBtn)
 
-        recheckBtn.frame = NSRect(x: cardW - 102, y: 12, width: 84, height: 26)
+        recheckBtn.frame = NSRect(x: cardW - 100, y: 10, width: 84, height: 26)
         recheckBtn.bezelStyle = .rounded
         recheckBtn.keyEquivalent = "\r"
         recheckBtn.target = self
@@ -804,6 +817,7 @@ private final class HUDBrowserSyncOverlay: NSView {
 
     func configure(forBundleID bundleID: String) {
         self.targetBundleID = bundleID
+        self.isUnlocked = false
         let name = MusicSourceRegistry.shared.displayName(forBundleID: bundleID)
         titleLabel.stringValue = "Enable Full Sync for \(name)"
         openBrowserBtn.title = "Open \(name)"
@@ -811,51 +825,82 @@ private final class HUDBrowserSyncOverlay: NSView {
         recheckBtn.isEnabled = true
 
         if bundleID == "com.apple.Safari" || bundleID == "com.apple.SafariTechnologyPreview" {
-            stepsLabel.stringValue = "In \(name)'s top menu bar, enable:\nSafari  ›  Settings (⌘,)  ›  Developer  ›  ✓ Allow JavaScript from Apple Events"
-            hintLabel.stringValue = "ⓘ No Developer tab? Enable it in Safari Settings › Advanced."
+            stepsLabel.stringValue =
+                "1. Safari Settings (⌘,) › Advanced › ☑ Show features for web developers\n" +
+                "2. Click the new Developer tab on the top bar of Safari Settings\n" +
+                "3. Tick ☑ Allow JavaScript from Apple Events"
+            hintLabel.stringValue = "● Live guide pinned — waiting for Safari (macOS requires 1-time tick)"
         } else {
-            stepsLabel.stringValue = "In \(name)'s top menu bar, enable:\nView  ›  Developer  ›  ✓ Allow JavaScript from Apple Events"
-            hintLabel.stringValue = "ⓘ Once enabled, click-to-seek, progress bar & live lyrics work instantly."
+            stepsLabel.stringValue =
+                "1. Click View in \(name)'s top menu bar\n" +
+                "2. Hover Developer › tick ✓ Allow JavaScript from Apple Events\n" +
+                "3. Done — progress bar, click-to-seek & live lyrics unlock instantly"
+            hintLabel.stringValue = "● Live guide pinned — waiting for \(name) (auto-closes when enabled)"
         }
+        startAutoCheckLoop()
+    }
+
+    private func startAutoCheckLoop() {
+        stopAutoCheck()
+        let t = Timer.scheduledTimer(withTimeInterval: 1.8, repeats: true) { [weak self] _ in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    self?.performCheck(manual: false)
+                }
+            }
+        }
+        autoCheckTimer = t
+        RunLoop.main.add(t, forMode: .common)
     }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
     override func scrollWheel(with event: NSEvent) {}
 
-    override func mouseDown(with event: NSEvent) {
-        let pt = convert(event.locationInWindow, from: nil)
-        if !cardEffect.frame.contains(pt) {
-            onDismiss?()
-        }
+    @objc private func laterTapped() {
+        stopAutoCheck()
+        onDismiss?()
     }
-
-    @objc private func laterTapped() { onDismiss?() }
 
     @objc private func openBrowserTapped() {
         onOpenBrowser?()
     }
 
     @objc private func recheckTapped() {
-        recheckBtn.isEnabled = false
-        statusLabel.isHidden = false
-        statusLabel.textColor = NSColor.white.withAlphaComponent(0.75)
-        statusLabel.stringValue = "Checking browser connection..."
+        performCheck(manual: true)
+    }
+
+    private func performCheck(manual: Bool) {
+        guard !isChecking, !isUnlocked else { return }
+        isChecking = true
+        if manual {
+            recheckBtn.isEnabled = false
+            statusLabel.isHidden = false
+            statusLabel.textColor = NSColor.white.withAlphaComponent(0.75)
+            statusLabel.stringValue = "Checking browser connection..."
+        }
 
         let bid = targetBundleID
         Task { @MainActor [weak self] in
             let unlocked = await MusicIPCBridge.shared.retryBrowserSync(forBundleID: bid)
             guard let self else { return }
+            self.isChecking = false
             self.recheckBtn.isEnabled = true
             if unlocked {
+                self.isUnlocked = true
+                self.stopAutoCheck()
+                self.hintLabel.textColor = NSColor(calibratedRed: 0.35, green: 0.92, blue: 0.55, alpha: 1.0)
+                self.hintLabel.stringValue = "✓ Connected! Full Sync & Seeking Unlocked!"
+                self.statusLabel.isHidden = false
                 self.statusLabel.textColor = NSColor(calibratedRed: 0.35, green: 0.92, blue: 0.55, alpha: 1.0)
                 self.statusLabel.stringValue = "✓ Full Sync & Seeking Enabled!"
                 NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.75) { [weak self] in
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.85) { [weak self] in
                     self?.onSyncUnlocked?()
                 }
-            } else {
+            } else if manual {
+                self.statusLabel.isHidden = false
                 self.statusLabel.textColor = NSColor(calibratedRed: 1.0, green: 0.72, blue: 0.35, alpha: 1.0)
-                self.statusLabel.stringValue = "Still disabled — make sure the checkbox is ticked, then click Re-check."
+                self.statusLabel.stringValue = "Not enabled yet — tick the checkbox above; this card detects it automatically."
                 self.shakeCard()
             }
         }
@@ -1631,6 +1676,9 @@ final class HUDContentView: NSView {
 
     // MARK: - Browser Sync Onboarding Modal
 
+    var isShowingBrowserSyncModal: Bool { browserSyncModal != nil }
+    var onBrowserSyncModalVisibilityChanged: ((Bool) -> Void)?
+
     func showBrowserSyncSetup(forBundleID bundleID: String? = nil) {
         let bid = bundleID ?? LyricsCoreEngine.shared.activeSourceID
         if browserSyncModal == nil {
@@ -1648,11 +1696,14 @@ final class HUDContentView: NSView {
             browserSyncModal = overlay
         }
         browserSyncModal?.configure(forBundleID: bid)
+        onBrowserSyncModalVisibilityChanged?(true)
     }
 
     func dismissBrowserSyncModal() {
+        browserSyncModal?.stopAutoCheck()
         browserSyncModal?.removeFromSuperview()
         browserSyncModal = nil
+        onBrowserSyncModalVisibilityChanged?(false)
     }
 
     func dismissActiveModalIfAny() -> Bool {

@@ -1,10 +1,10 @@
 {
-  "version": "2.1.0",
-  "build": 61,
+  "version": "2.1.1",
+  "build": 62,
   "release_date": "2026-11-28",
-  "release_notes": "Release v2.1.0 (Build 61) — Full Bi-Directional Browser Seek, Timeline Scrubber & Power-User HUD:\n• Full Bi-Directional Seek & Exact Sync for Web Browsers: Drag-to-scrub, click-to-seek on any lyric line, Play/Pause, Next, Previous, playbackRate (0.5x–2x) tracking, and YouTube Ad detection across Safari, Chrome, Brave, Arc, Edge, Vivaldi, Opera, and YTMDesktop (:9863).\n• Interactive Timeline Scrubber & Active Source Badge: 60 FPS AppKit scrubber with hover thumb, elapsed / −remaining toggle, 1.5s seek-hold anti-snapback guard, honest sync states, and 10-second Guided Browser Full-Sync Setup Card.\n• Per-Track Lyrics Sync Offset & 1-Click Sync-to-Line: Fine-tune out-of-sync YouTube/MV uploads with [ / ] / \\ or right-click any lyric line → \"Sync Lyrics to This Line\" (saved per track in 500-entry LRU calibration store).\n• Smarter Lyrics Accuracy: Duration-scored LRCLIB matching, non-music YouTube gating (podcasts/reviews/vlogs no longer fetch random lyrics), and clean Instrumental / Loading / Not Found states.\n• Power-User HUD Workflow: Pin HUD Always on Top (draggable), HUD keyboard shortcuts (Space, ←/→, [/]/\\, ↑/↓, ⌘C, P, ⌘,, Esc), Right-Click Lyric Context Menu, and Right-Click Menu Bar Quick Menu.",
-  "download_url": "https://github.com/tum212/Lyrics-Menu-Bar/releases/download/v2.1.0/LyricsMenuBar-2.1.0.dmg",
-  "download_url_lite": "https://github.com/tum212/Lyrics-Menu-Bar/releases/download/v2.1.0/LyricsMenuBar-2.1.0.dmg",
+  "release_notes": "Release v2.1.1 (Build 62) — Persistent Auto-Detecting Browser Full-Sync Guide:\n• Browser Full-Sync Setup Card now stays pinned & draggable on screen until you finish enabling it (no longer dismisses when clicking Safari/Chrome).\n• Clear numbered 3-step Safari instructions (starting with Advanced › Show features for web developers → Developer tab → Allow JavaScript from Apple Events).\n• Live 1.8s Auto-Detection: automatically detects when you tick the checkbox, flashes green confirmation, and unlocks exact progress bar & click-to-seek immediately without clicking Re-check.\n• Includes all v2.1.0 features: Bi-directional Browser Seek, 60 FPS Timeline Scrubber, Active Source Badge, Per-Track Lyrics Offset, Pin HUD, Keyboard Shortcuts, and Right-Click Menu Bar Quick Menu.",
+  "download_url": "https://github.com/tum212/Lyrics-Menu-Bar/releases/download/v2.1.1/LyricsMenuBar-2.1.1.dmg",
+  "download_url_lite": "https://github.com/tum212/Lyrics-Menu-Bar/releases/download/v2.1.1/LyricsMenuBar-2.1.1.dmg",
   "mandatory": false,
   "lyrics_endpoints": {
     "lrclib_search": "https://lrclib.net/api/search",

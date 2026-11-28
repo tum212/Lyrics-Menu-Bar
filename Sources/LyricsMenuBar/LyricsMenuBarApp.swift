@@ -183,6 +183,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         hudContent.onTemporaryPinForSetup = { [weak self] in
             self?.temporaryPinForSetup()
         }
+        hudContent.onBrowserSyncModalVisibilityChanged = { [weak self] showing in
+            guard let self else { return }
+            self.panel?.isMovableByWindowBackground = self.isHUDPinned || showing
+        }
         self.hudContentView = hudContent
         glassView.addSubview(hudContent)
 
@@ -321,7 +325,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
 
     private var isDismissGuarded: Bool {
-        isHUDPinned || CACurrentMediaTime() < tempPinnedUntil || isUpdateInProgress()
+        isHUDPinned || (hudContentView?.isShowingBrowserSyncModal == true) || CACurrentMediaTime() < tempPinnedUntil || isUpdateInProgress()
     }
 
     @objc private func handleModalPresentationEnded() {
