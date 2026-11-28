@@ -457,7 +457,7 @@ public final class LyricsCoreEngine {
     }
 
     public var currentVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.0.3"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.0.4"
     }
     public var currentBuild: Int {
         Int(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "0") ?? 0
@@ -824,7 +824,7 @@ public final class LyricsCoreEngine {
         inFlightArtworkKey = trackArtKey
         artworkTask?.cancel()
 
-        let maxDim: CGFloat = AppPerformance.isUltraLightMode ? 240 : 300
+        let maxDim: CGFloat = AppPerformance.isUltraLightMode ? 260 : 320
         let retryDelays = self.retryIntervals
 
         artworkTask = Task { [weak self] in

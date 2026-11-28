@@ -1,10 +1,10 @@
 {
-  "version": "3.0.3",
-  "build": 73,
+  "version": "3.0.4",
+  "build": 74,
   "release_date": "2026-11-29",
-  "release_notes": "Release v3.0.3 (Build 73) — Cover Art Accuracy Overhaul (Apple Music, Spotify & YouTube):\n• Apple Music Streaming Cover Fix: Detects macOS Music.app's stale AppleScript artwork bug on streaming tracks (`URL track` / non-downloaded artwork) and resolves the exact Apple Catalog artwork matched by track, artist, album, and duration while preserving instant offline local-file artwork.\n• Smarter Rust iTunes Artwork Scoring: Strict word-boundary track matching, multi-artist segment matching, album/deluxe scoring, duration proximity, and anti-cover/karaoke/remix filtering.\n• Zero Stale Artwork Races: Includes album in ArtworkCache keys, prevents YouTube 16:9 thumbnails from polluting Spotify/Apple Music cache, verifies Spotify track/artist on async URL fetches, upgrades fallback covers when authoritative URLs arrive, and guards against stale YouTube SPA thumbnails.",
-  "download_url": "https://github.com/tum212/Lyrics-Menu-Bar/releases/download/v3.0.3/LyricsMenuBar-3.0.3.dmg",
-  "download_url_lite": "https://github.com/tum212/Lyrics-Menu-Bar/releases/download/v3.0.3/LyricsMenuBar-3.0.3.dmg",
+  "release_notes": "Release v3.0.4 (Build 74) — Larger Album Artwork & Balanced Left-Column HUD Layout:\n• Larger Album Cover: Enlarged HUD artwork from 100×100pt to 124×124pt (+54% larger visual area) with crisp 2× Retina decoding (320px) and concentric corner alignment.\n• Lowered Timeline Scrubber: Repositioned the interactive timeline scrubber closer to the playback controls for cleaner vertical balance and a wider lyrics column.",
+  "download_url": "https://github.com/tum212/Lyrics-Menu-Bar/releases/download/v3.0.4/LyricsMenuBar-3.0.4.dmg",
+  "download_url_lite": "https://github.com/tum212/Lyrics-Menu-Bar/releases/download/v3.0.4/LyricsMenuBar-3.0.4.dmg",
   "mandatory": false,
   "lyrics_endpoints": {
     "lrclib_search": "https://lrclib.net/api/search",
