@@ -42,6 +42,14 @@ private func rasterizeRetinaSymbol(
     return ctx.makeImage()
 }
 
+private func formatClockTime(_ sec: Double) -> String {
+    guard sec.isFinite && sec >= 0 else { return "0:00" }
+    let total = Int(sec.rounded(.down))
+    let m = total / 60
+    let s = total % 60
+    return String(format: "%d:%02d", m, s)
+}
+
 // MARK: - Tactile Circular Control Button (AppKit + CASpringAnimation)
 
 @MainActor
@@ -56,6 +64,7 @@ private final class TactileCircleButton: NSView {
     private var isPressed = false
     private var trackingAreaRef: NSTrackingArea?
 
+    var isOverlayBlocking: (() -> Bool)?
     var onClick: (() -> Void)?
 
     init(frame: NSRect, symbolName: String, iconSize: CGFloat) {
@@ -115,9 +124,14 @@ private final class TactileCircleButton: NSView {
         iconLayer.contentsScale = scale
     }
 
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
-        true
+    func pulse() {
+        animateScale(0.86)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.09) { [weak self] in
+            self?.animateScale(1.0)
+        }
     }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -128,7 +142,7 @@ private final class TactileCircleButton: NSView {
     }
 
     override func mouseEntered(with event: NSEvent) {
-        guard !LyricsCoreEngine.shared.showUpdateModal else { return }
+        guard !(isOverlayBlocking?() ?? false) else { return }
         isHovered = true
         updateAppearance()
         animateScale(1.06)
@@ -142,7 +156,7 @@ private final class TactileCircleButton: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
-        guard !LyricsCoreEngine.shared.showUpdateModal else { return }
+        guard !(isOverlayBlocking?() ?? false) else { return }
         isPressed = true
         animateScale(0.86)
     }
@@ -191,7 +205,7 @@ private final class TactileCircleButton: NSView {
     }
 }
 
-// MARK: - Circular Glass Icon Button (Settings / Close)
+// MARK: - Circular Glass Icon Button (Pin / Settings / Close)
 
 @MainActor
 private final class GlassIconCircleButton: NSView {
@@ -199,12 +213,14 @@ private final class GlassIconCircleButton: NSView {
     private let iconOverlayView = NSView()
     private let iconLayer = CALayer()
     private let badgeLayer = CALayer()
-    private let symbolName: String
+    private var symbolName: String
+    private var tintColor: NSColor = NSColor.white.withAlphaComponent(0.92)
     private let pointSize: CGFloat
     private let weight: NSFont.Weight
     private var backingScale: CGFloat = 2.0
     private var trackingAreaRef: NSTrackingArea?
     var isPointerInside: Bool = false
+    var isOverlayBlocking: (() -> Bool)?
     var onHoverChange: ((Bool) -> Void)?
     var onClick: (() -> Void)?
 
@@ -227,7 +243,6 @@ private final class GlassIconCircleButton: NSView {
         bg.layer?.borderColor = NSColor.white.withAlphaComponent(0.22).cgColor
         addSubview(bg)
 
-        // Dedicated overlay NSView ABOVE NSVisualEffectView so AppKit always composites icons on top!
         iconOverlayView.frame = bounds
         iconOverlayView.wantsLayer = true
         iconOverlayView.layer?.backgroundColor = NSColor.clear.cgColor
@@ -244,6 +259,15 @@ private final class GlassIconCircleButton: NSView {
         badgeLayer.backgroundColor = NSColor.systemOrange.cgColor
         badgeLayer.isHidden = true
         iconOverlayView.layer?.addSublayer(badgeLayer)
+    }
+
+    func setSymbol(_ name: String, tint: NSColor? = nil, activeBorder: Bool = false) {
+        self.symbolName = name
+        if let tint { self.tintColor = tint }
+        bg.layer?.borderColor = activeBorder
+            ? NSColor(calibratedRed: 0.35, green: 0.78, blue: 1.0, alpha: 0.75).cgColor
+            : NSColor.white.withAlphaComponent(0.22).cgColor
+        updateSymbolTexture()
     }
 
     override func viewDidMoveToWindow() {
@@ -263,7 +287,7 @@ private final class GlassIconCircleButton: NSView {
             symbolName,
             pointSize: pointSize,
             weight: weight,
-            color: NSColor.white.withAlphaComponent(0.92),
+            color: tintColor,
             canvasSize: bounds.size,
             scale: scale
         )
@@ -278,9 +302,7 @@ private final class GlassIconCircleButton: NSView {
         badgeLayer.isHidden = !show
     }
 
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
-        true
-    }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -297,7 +319,7 @@ private final class GlassIconCircleButton: NSView {
     }
 
     override func mouseEntered(with event: NSEvent) {
-        guard !LyricsCoreEngine.shared.showUpdateModal else { return }
+        guard !(isOverlayBlocking?() ?? false) else { return }
         isPointerInside = true
         onHoverChange?(true)
         NSCursor.pointingHand.set()
@@ -310,13 +332,13 @@ private final class GlassIconCircleButton: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
-        guard !LyricsCoreEngine.shared.showUpdateModal else { return }
+        guard !(isOverlayBlocking?() ?? false) else { return }
         iconLayer.opacity = 0.55
     }
 
     override func mouseUp(with event: NSEvent) {
         iconLayer.opacity = 1.0
-        guard !LyricsCoreEngine.shared.showUpdateModal else { return }
+        guard !(isOverlayBlocking?() ?? false) else { return }
         let pt = convert(event.locationInWindow, from: nil)
         if bounds.contains(pt) {
             onClick?()
@@ -329,15 +351,14 @@ private final class ClickableAreaView: NSView {
     private var trackingAreaRef: NSTrackingArea?
     var onClick: (() -> Void)?
     var isClickEnabled: (() -> Bool)?
+    var isOverlayBlocking: (() -> Bool)?
 
     override func hitTest(_ point: NSPoint) -> NSView? {
         let local = convert(point, from: superview)
         return bounds.contains(local) ? self : nil
     }
 
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
-        true
-    }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -348,7 +369,7 @@ private final class ClickableAreaView: NSView {
     }
 
     override func mouseEntered(with event: NSEvent) {
-        guard !LyricsCoreEngine.shared.showUpdateModal else { return }
+        guard !(isOverlayBlocking?() ?? false) else { return }
         if isClickEnabled?() ?? true {
             NSCursor.pointingHand.set()
         }
@@ -361,11 +382,490 @@ private final class ClickableAreaView: NSView {
     override func mouseDown(with event: NSEvent) {}
 
     override func mouseUp(with event: NSEvent) {
-        guard !LyricsCoreEngine.shared.showUpdateModal else { return }
+        guard !(isOverlayBlocking?() ?? false) else { return }
         let pt = convert(event.locationInWindow, from: nil)
         if bounds.contains(pt), (isClickEnabled?() ?? true) {
             onClick?()
         }
+    }
+}
+
+// MARK: - Pure CALayer 60 FPS Interactive Timeline Scrubber (26pt height, Left Column)
+
+@MainActor
+private final class HUDTimelineScrubber: NSView {
+    private let trackLayer = CALayer()
+    private let hoverFillLayer = CALayer()
+    private let fillLayer = CALayer()
+    private let thumbLayer = CALayer()
+
+    private let elapsedLabel = NSTextField(labelWithString: "0:00")
+    private let rightLabel = NSTextField(labelWithString: "-0:00")
+    private let statusPill = NSButton(frame: .zero)
+
+    private var trackingAreaRef: NSTrackingArea?
+    private var isHovered = false
+    private var isDragging = false
+    private var showTotalInsteadOfRemaining = false
+
+    private var currentTimeVal: Double = 0
+    private var durationVal: Double = 0
+    private var dragTargetTime: Double = 0
+    private var hoverFraction: CGFloat = -1
+    private var capabilities: PlayerCapabilities = .fullNative
+    private var clockMode: ClockMode = .exact
+
+    var isOverlayBlocking: (() -> Bool)?
+    var onCommitSeek: ((Double) -> Void)?
+    var onEnableSyncTapped: (() -> Void)?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        setup()
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) not supported")
+    }
+
+    private func setup() {
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.clear.cgColor
+        layer?.masksToBounds = false
+
+        let railY: CGFloat = 17.0
+        trackLayer.anchorPoint = CGPoint(x: 0.0, y: 0.5)
+        trackLayer.position = CGPoint(x: 0, y: railY)
+        trackLayer.bounds = CGRect(x: 0, y: 0, width: bounds.width, height: 3.0)
+        trackLayer.cornerRadius = 1.5
+        trackLayer.backgroundColor = NSColor.white.withAlphaComponent(0.18).cgColor
+        layer?.addSublayer(trackLayer)
+
+        hoverFillLayer.anchorPoint = CGPoint(x: 0.0, y: 0.5)
+        hoverFillLayer.position = CGPoint(x: 0, y: railY)
+        hoverFillLayer.bounds = CGRect(x: 0, y: 0, width: 0, height: 5.0)
+        hoverFillLayer.cornerRadius = 2.5
+        hoverFillLayer.backgroundColor = NSColor.white.withAlphaComponent(0.26).cgColor
+        hoverFillLayer.isHidden = true
+        layer?.addSublayer(hoverFillLayer)
+
+        fillLayer.anchorPoint = CGPoint(x: 0.0, y: 0.5)
+        fillLayer.position = CGPoint(x: 0, y: railY)
+        fillLayer.bounds = CGRect(x: 0, y: 0, width: 0, height: 3.0)
+        fillLayer.cornerRadius = 1.5
+        fillLayer.backgroundColor = NSColor.white.withAlphaComponent(0.85).cgColor
+        layer?.addSublayer(fillLayer)
+
+        thumbLayer.anchorPoint = CGPoint(x: 0.5, y: 0.5)
+        thumbLayer.position = CGPoint(x: 0, y: railY)
+        thumbLayer.bounds = CGRect(x: 0, y: 0, width: 10, height: 10)
+        thumbLayer.cornerRadius = 5.0
+        thumbLayer.backgroundColor = NSColor.white.cgColor
+        thumbLayer.shadowColor = NSColor.black.cgColor
+        thumbLayer.shadowOpacity = 0.35
+        thumbLayer.shadowRadius = 2.0
+        thumbLayer.shadowOffset = .zero
+        thumbLayer.transform = CATransform3DMakeScale(0.01, 0.01, 1.0)
+        thumbLayer.opacity = 0.0
+        layer?.addSublayer(thumbLayer)
+
+        elapsedLabel.frame = NSRect(x: 0, y: 0, width: 54, height: 12)
+        elapsedLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .medium)
+        elapsedLabel.textColor = NSColor.white.withAlphaComponent(0.55)
+        elapsedLabel.alignment = .left
+        addSubview(elapsedLabel)
+
+        rightLabel.frame = NSRect(x: bounds.width - 54, y: 0, width: 54, height: 12)
+        rightLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .medium)
+        rightLabel.textColor = NSColor.white.withAlphaComponent(0.55)
+        rightLabel.alignment = .right
+        addSubview(rightLabel)
+
+        statusPill.frame = NSRect(x: bounds.width - 74, y: -1, width: 74, height: 14)
+        statusPill.isBordered = false
+        statusPill.wantsLayer = true
+        statusPill.layer?.cornerRadius = 7.0
+        statusPill.layer?.backgroundColor = NSColor.systemOrange.withAlphaComponent(0.24).cgColor
+        statusPill.font = NSFont.systemFont(ofSize: 8.5, weight: .semibold)
+        statusPill.contentTintColor = NSColor(calibratedRed: 1.0, green: 0.78, blue: 0.35, alpha: 1.0)
+        statusPill.title = "Enable Sync"
+        statusPill.target = self
+        statusPill.action = #selector(statusPillClicked)
+        statusPill.isHidden = true
+        addSubview(statusPill)
+    }
+
+    @objc private func statusPillClicked() {
+        if capabilities.contains(.requiresBrowserJS) {
+            onEnableSyncTapped?()
+        }
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingAreaRef { removeTrackingArea(existing) }
+        let area = NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .mouseMoved, .activeInKeyWindow, .inVisibleRect], owner: self, userInfo: nil)
+        addTrackingArea(area)
+        trackingAreaRef = area
+    }
+
+    private var isInteractiveSeekable: Bool {
+        capabilities.contains(.canSeek) && durationVal > 1.0 && !capabilities.contains(.isAdPlaying)
+    }
+
+    func update(currentTime: Double, duration: Double, capabilities: PlayerCapabilities, clockMode: ClockMode, hasTrack: Bool) {
+        self.capabilities = capabilities
+        self.clockMode = clockMode
+        self.durationVal = max(0, duration)
+        if !isDragging {
+            self.currentTimeVal = max(0, currentTime)
+        }
+
+        if !hasTrack {
+            isHidden = true
+            return
+        }
+        isHidden = false
+
+        let shownTime = isDragging ? dragTargetTime : currentTimeVal
+        let fraction: CGFloat = durationVal > 0.5 ? CGFloat(min(1.0, max(0.0, shownTime / durationVal))) : 0.0
+
+        // Status pill & right timestamp
+        if capabilities.contains(.isAdPlaying) {
+            statusPill.isHidden = false
+            statusPill.title = "Ad Playing"
+            statusPill.layer?.backgroundColor = NSColor.systemYellow.withAlphaComponent(0.20).cgColor
+            statusPill.contentTintColor = NSColor(calibratedRed: 1.0, green: 0.88, blue: 0.4, alpha: 1.0)
+            statusPill.isEnabled = false
+            rightLabel.isHidden = true
+            elapsedLabel.stringValue = formatClockTime(shownTime)
+        } else if capabilities.contains(.requiresBrowserJS) {
+            statusPill.isHidden = false
+            statusPill.title = "Enable Sync"
+            statusPill.layer?.backgroundColor = NSColor.systemOrange.withAlphaComponent(0.24).cgColor
+            statusPill.contentTintColor = NSColor(calibratedRed: 1.0, green: 0.78, blue: 0.35, alpha: 1.0)
+            statusPill.isEnabled = true
+            rightLabel.isHidden = true
+            elapsedLabel.stringValue = "~\(formatClockTime(shownTime))"
+        } else if clockMode == .approximate {
+            statusPill.isHidden = false
+            statusPill.title = "Approx"
+            statusPill.layer?.backgroundColor = NSColor.white.withAlphaComponent(0.12).cgColor
+            statusPill.contentTintColor = NSColor.white.withAlphaComponent(0.65)
+            statusPill.isEnabled = false
+            rightLabel.isHidden = true
+            elapsedLabel.stringValue = "~\(formatClockTime(shownTime))"
+        } else {
+            statusPill.isHidden = true
+            rightLabel.isHidden = false
+            elapsedLabel.stringValue = formatClockTime(shownTime)
+            if durationVal > 0.5 {
+                if showTotalInsteadOfRemaining {
+                    rightLabel.stringValue = formatClockTime(durationVal)
+                } else {
+                    rightLabel.stringValue = "-\(formatClockTime(max(0, durationVal - shownTime)))"
+                }
+            } else {
+                rightLabel.stringValue = "--:--"
+            }
+        }
+
+        let railH: CGFloat = (isHovered || isDragging) && isInteractiveSeekable ? 5.0 : 3.0
+        let fillW = bounds.width * fraction
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        trackLayer.bounds = CGRect(x: 0, y: 0, width: bounds.width, height: railH)
+        trackLayer.cornerRadius = railH / 2.0
+        fillLayer.bounds = CGRect(x: 0, y: 0, width: fillW, height: railH)
+        fillLayer.cornerRadius = railH / 2.0
+        fillLayer.backgroundColor = NSColor.white.withAlphaComponent(isInteractiveSeekable ? 0.88 : 0.35).cgColor
+        thumbLayer.position = CGPoint(x: max(5, min(bounds.width - 5, fillW)), y: 17.0)
+
+        if isHovered && isInteractiveSeekable && !isDragging && hoverFraction >= 0 {
+            hoverFillLayer.isHidden = false
+            hoverFillLayer.bounds = CGRect(x: 0, y: 0, width: bounds.width * hoverFraction, height: railH)
+        } else {
+            hoverFillLayer.isHidden = true
+        }
+        CATransaction.commit()
+    }
+
+    private func setHoverVisuals(_ active: Bool) {
+        let showThumb = active && isInteractiveSeekable
+        CATransaction.begin()
+        CATransaction.setAnimationDuration(0.14)
+        thumbLayer.opacity = showThumb ? 1.0 : 0.0
+        let scale: CGFloat = isDragging ? 1.2 : (showThumb ? 1.0 : 0.01)
+        thumbLayer.transform = CATransform3DMakeScale(scale, scale, 1.0)
+        elapsedLabel.textColor = NSColor.white.withAlphaComponent(showThumb ? 0.90 : 0.55)
+        rightLabel.textColor = NSColor.white.withAlphaComponent(showThumb ? 0.80 : 0.55)
+        CATransaction.commit()
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        guard !(isOverlayBlocking?() ?? false) else { return }
+        isHovered = true
+        if isInteractiveSeekable { NSCursor.pointingHand.set() }
+        setHoverVisuals(true)
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        guard !(isOverlayBlocking?() ?? false) else { return }
+        let pt = convert(event.locationInWindow, from: nil)
+        hoverFraction = max(0, min(1, pt.x / max(1, bounds.width)))
+        if isInteractiveSeekable && pt.y >= 10 {
+            NSCursor.pointingHand.set()
+        } else if !statusPill.isHidden && statusPill.frame.contains(pt) && statusPill.isEnabled {
+            NSCursor.pointingHand.set()
+        } else if !rightLabel.isHidden && rightLabel.frame.contains(pt) {
+            NSCursor.pointingHand.set()
+        } else {
+            NSCursor.arrow.set()
+        }
+        update(currentTime: currentTimeVal, duration: durationVal, capabilities: capabilities, clockMode: clockMode, hasTrack: true)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+        hoverFraction = -1
+        if !isDragging {
+            NSCursor.arrow.set()
+            setHoverVisuals(false)
+            update(currentTime: currentTimeVal, duration: durationVal, capabilities: capabilities, clockMode: clockMode, hasTrack: true)
+        }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard !(isOverlayBlocking?() ?? false) else { return }
+        let pt = convert(event.locationInWindow, from: nil)
+        if !rightLabel.isHidden && rightLabel.frame.contains(pt) {
+            showTotalInsteadOfRemaining.toggle()
+            update(currentTime: currentTimeVal, duration: durationVal, capabilities: capabilities, clockMode: clockMode, hasTrack: true)
+            return
+        }
+        guard isInteractiveSeekable else {
+            if capabilities.contains(.requiresBrowserJS) {
+                onEnableSyncTapped?()
+            }
+            return
+        }
+        isDragging = true
+        let frac = max(0.0, min(1.0, Double(pt.x / max(1, bounds.width))))
+        dragTargetTime = frac * durationVal
+        setHoverVisuals(true)
+        update(currentTime: dragTargetTime, duration: durationVal, capabilities: capabilities, clockMode: clockMode, hasTrack: true)
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard isDragging else { return }
+        let pt = convert(event.locationInWindow, from: nil)
+        let frac = max(0.0, min(1.0, Double(pt.x / max(1, bounds.width))))
+        dragTargetTime = frac * durationVal
+        update(currentTime: dragTargetTime, duration: durationVal, capabilities: capabilities, clockMode: clockMode, hasTrack: true)
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        guard isDragging else { return }
+        isDragging = false
+        currentTimeVal = dragTargetTime
+        onCommitSeek?(dragTargetTime)
+        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+        setHoverVisuals(isHovered)
+        update(currentTime: currentTimeVal, duration: durationVal, capabilities: capabilities, clockMode: clockMode, hasTrack: true)
+    }
+}
+
+// MARK: - Guided 10-Second Browser Full-Sync Onboarding Overlay
+
+@MainActor
+private final class HUDBrowserSyncOverlay: NSView {
+    private let cardEffect = NSVisualEffectView()
+    private let cardTintLayer = CALayer()
+    private let cardBorderLayer = CAShapeLayer()
+    private let titleLabel = NSTextField(labelWithString: "Enable Full Sync")
+    private let subtitleLabel = NSTextField(labelWithString: "Unlock exact progress bar, click-to-seek & live lyrics sync.")
+    private let stepsLabel = NSTextField(wrappingLabelWithString: "")
+    private let hintLabel = NSTextField(labelWithString: "")
+    private let statusLabel = NSTextField(labelWithString: "")
+    private let laterBtn = NSButton(title: "Later", target: nil, action: nil)
+    private let openBrowserBtn = NSButton(title: "Open Browser", target: nil, action: nil)
+    private let recheckBtn = NSButton(title: "Re-check", target: nil, action: nil)
+
+    private var targetBundleID: String = "com.apple.Safari"
+    var onDismiss: (() -> Void)?
+    var onOpenBrowser: (() -> Void)?
+    var onSyncUnlocked: (() -> Void)?
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        setup()
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) not supported")
+    }
+
+    private func setup() {
+        wantsLayer = true
+        layer?.backgroundColor = NSColor.black.withAlphaComponent(0.42).cgColor
+        layer?.cornerRadius = 26
+        layer?.cornerCurve = .continuous
+
+        let cardW: CGFloat = 424
+        let cardH: CGFloat = 204
+        let cardFrame = NSRect(x: (bounds.width - cardW) / 2.0, y: (bounds.height - cardH) / 2.0, width: cardW, height: cardH)
+
+        cardEffect.frame = cardFrame
+        cardEffect.material = .hudWindow
+        cardEffect.blendingMode = .withinWindow
+        cardEffect.state = .active
+        cardEffect.wantsLayer = true
+        cardEffect.layer?.cornerRadius = 16
+        cardEffect.layer?.cornerCurve = .continuous
+        cardEffect.layer?.masksToBounds = true
+
+        cardTintLayer.frame = cardEffect.bounds
+        cardTintLayer.backgroundColor = NSColor(white: 0.10, alpha: 0.84).cgColor
+        cardEffect.layer?.addSublayer(cardTintLayer)
+
+        cardBorderLayer.frame = cardEffect.bounds
+        cardBorderLayer.path = CGPath(roundedRect: cardEffect.bounds.insetBy(dx: 0.5, dy: 0.5), cornerWidth: 15.5, cornerHeight: 15.5, transform: nil)
+        cardBorderLayer.fillColor = NSColor.clear.cgColor
+        cardBorderLayer.strokeColor = NSColor.white.withAlphaComponent(0.28).cgColor
+        cardBorderLayer.lineWidth = 0.75
+        cardBorderLayer.contentsScale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+        cardEffect.layer?.addSublayer(cardBorderLayer)
+        addSubview(cardEffect)
+
+        titleLabel.frame = NSRect(x: 18, y: cardH - 34, width: 350, height: 19)
+        titleLabel.font = NSFont.systemFont(ofSize: 13.5, weight: .bold)
+        titleLabel.textColor = .white
+        cardEffect.addSubview(titleLabel)
+
+        subtitleLabel.frame = NSRect(x: 18, y: cardH - 52, width: 376, height: 15)
+        subtitleLabel.font = NSFont.systemFont(ofSize: 11)
+        subtitleLabel.textColor = NSColor.white.withAlphaComponent(0.72)
+        cardEffect.addSubview(subtitleLabel)
+
+        let closeBtn = NSButton(frame: NSRect(x: cardW - 34, y: cardH - 34, width: 20, height: 20))
+        closeBtn.isBordered = false
+        closeBtn.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: "Close")
+        closeBtn.contentTintColor = NSColor.white.withAlphaComponent(0.75)
+        closeBtn.target = self
+        closeBtn.action = #selector(laterTapped)
+        cardEffect.addSubview(closeBtn)
+
+        let box = NSView(frame: NSRect(x: 18, y: 60, width: cardW - 36, height: 82))
+        box.wantsLayer = true
+        box.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.30).cgColor
+        box.layer?.cornerRadius = 10
+        box.layer?.borderWidth = 0.5
+        box.layer?.borderColor = NSColor.white.withAlphaComponent(0.12).cgColor
+
+        stepsLabel.frame = NSRect(x: 12, y: 28, width: box.bounds.width - 24, height: 46)
+        stepsLabel.font = NSFont.systemFont(ofSize: 11.5, weight: .medium)
+        stepsLabel.textColor = NSColor.white.withAlphaComponent(0.95)
+        box.addSubview(stepsLabel)
+
+        hintLabel.frame = NSRect(x: 12, y: 8, width: box.bounds.width - 24, height: 16)
+        hintLabel.font = NSFont.systemFont(ofSize: 10)
+        hintLabel.textColor = NSColor(calibratedRed: 0.55, green: 0.82, blue: 1.0, alpha: 0.90)
+        box.addSubview(hintLabel)
+        cardEffect.addSubview(box)
+
+        statusLabel.frame = NSRect(x: 18, y: 42, width: cardW - 36, height: 15)
+        statusLabel.font = NSFont.systemFont(ofSize: 10.5, weight: .medium)
+        statusLabel.textColor = NSColor(calibratedRed: 1.0, green: 0.72, blue: 0.35, alpha: 1.0)
+        statusLabel.isHidden = true
+        cardEffect.addSubview(statusLabel)
+
+        laterBtn.frame = NSRect(x: 18, y: 12, width: 72, height: 26)
+        laterBtn.bezelStyle = .rounded
+        laterBtn.target = self
+        laterBtn.action = #selector(laterTapped)
+        cardEffect.addSubview(laterBtn)
+
+        openBrowserBtn.frame = NSRect(x: cardW - 216, y: 12, width: 108, height: 26)
+        openBrowserBtn.bezelStyle = .rounded
+        openBrowserBtn.target = self
+        openBrowserBtn.action = #selector(openBrowserTapped)
+        cardEffect.addSubview(openBrowserBtn)
+
+        recheckBtn.frame = NSRect(x: cardW - 102, y: 12, width: 84, height: 26)
+        recheckBtn.bezelStyle = .rounded
+        recheckBtn.keyEquivalent = "\r"
+        recheckBtn.target = self
+        recheckBtn.action = #selector(recheckTapped)
+        cardEffect.addSubview(recheckBtn)
+    }
+
+    func configure(forBundleID bundleID: String) {
+        self.targetBundleID = bundleID
+        let name = MusicSourceRegistry.shared.displayName(forBundleID: bundleID)
+        titleLabel.stringValue = "Enable Full Sync for \(name)"
+        openBrowserBtn.title = "Open \(name)"
+        statusLabel.isHidden = true
+        recheckBtn.isEnabled = true
+
+        if bundleID == "com.apple.Safari" || bundleID == "com.apple.SafariTechnologyPreview" {
+            stepsLabel.stringValue = "In \(name)'s top menu bar, enable:\nSafari  ›  Settings (⌘,)  ›  Developer  ›  ✓ Allow JavaScript from Apple Events"
+            hintLabel.stringValue = "ⓘ No Developer tab? Enable it in Safari Settings › Advanced."
+        } else {
+            stepsLabel.stringValue = "In \(name)'s top menu bar, enable:\nView  ›  Developer  ›  ✓ Allow JavaScript from Apple Events"
+            hintLabel.stringValue = "ⓘ Once enabled, click-to-seek, progress bar & live lyrics work instantly."
+        }
+    }
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override func scrollWheel(with event: NSEvent) {}
+
+    override func mouseDown(with event: NSEvent) {
+        let pt = convert(event.locationInWindow, from: nil)
+        if !cardEffect.frame.contains(pt) {
+            onDismiss?()
+        }
+    }
+
+    @objc private func laterTapped() { onDismiss?() }
+
+    @objc private func openBrowserTapped() {
+        onOpenBrowser?()
+    }
+
+    @objc private func recheckTapped() {
+        recheckBtn.isEnabled = false
+        statusLabel.isHidden = false
+        statusLabel.textColor = NSColor.white.withAlphaComponent(0.75)
+        statusLabel.stringValue = "Checking browser connection..."
+
+        let bid = targetBundleID
+        Task { @MainActor [weak self] in
+            let unlocked = await MusicIPCBridge.shared.retryBrowserSync(forBundleID: bid)
+            guard let self else { return }
+            self.recheckBtn.isEnabled = true
+            if unlocked {
+                self.statusLabel.textColor = NSColor(calibratedRed: 0.35, green: 0.92, blue: 0.55, alpha: 1.0)
+                self.statusLabel.stringValue = "✓ Full Sync & Seeking Enabled!"
+                NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.75) { [weak self] in
+                    self?.onSyncUnlocked?()
+                }
+            } else {
+                self.statusLabel.textColor = NSColor(calibratedRed: 1.0, green: 0.72, blue: 0.35, alpha: 1.0)
+                self.statusLabel.stringValue = "Still disabled — make sure the checkbox is ticked, then click Re-check."
+                self.shakeCard()
+            }
+        }
+    }
+
+    private func shakeCard() {
+        let anim = CAKeyframeAnimation(keyPath: "transform.translation.x")
+        anim.values = [0, -5, 5, -4, 4, 0]
+        anim.duration = 0.28
+        cardEffect.layer?.add(anim, forKey: "shake")
     }
 }
 
@@ -438,7 +938,6 @@ private final class HUDUpdateModalOverlay: NSView {
         cardEffect.layer?.addSublayer(cardBorderLayer)
         addSubview(cardEffect)
 
-        // Header: App Icon
         let iconView = NSImageView(frame: NSRect(x: 16, y: cardH - 16 - 44, width: 44, height: 44))
         iconView.image = NSApp.applicationIconImage
         iconView.wantsLayer = true
@@ -477,7 +976,6 @@ private final class HUDUpdateModalOverlay: NSView {
         closeBtn.action = #selector(dismissTapped)
         cardEffect.addSubview(closeBtn)
 
-        // Notes Box (Properly configured scrollable NSTextView!)
         notesScroll.frame = NSRect(x: 16, y: 54, width: cardW - 32, height: 74)
         notesScroll.hasVerticalScroller = true
         notesScroll.hasHorizontalScroller = false
@@ -507,7 +1005,6 @@ private final class HUDUpdateModalOverlay: NSView {
         notesScroll.documentView = notesTextView
         cardEffect.addSubview(notesScroll)
 
-        // Progress Area
         progressContainer.frame = NSRect(x: 16, y: 54, width: cardW - 32, height: 54)
         progressContainer.wantsLayer = true
         progressContainer.layer?.backgroundColor = NSColor.black.withAlphaComponent(0.28).cgColor
@@ -537,7 +1034,6 @@ private final class HUDUpdateModalOverlay: NSView {
         progressContainer.isHidden = true
         cardEffect.addSubview(progressContainer)
 
-        // Installing
         installingSpinner.style = .spinning
         installingSpinner.controlSize = .small
         installingSpinner.frame = NSRect(x: 115, y: 74, width: 16, height: 16)
@@ -549,7 +1045,6 @@ private final class HUDUpdateModalOverlay: NSView {
         cardEffect.addSubview(installingSpinner)
         cardEffect.addSubview(installingLabel)
 
-        // Footer Buttons
         laterButton.frame = NSRect(x: 16, y: 14, width: 78, height: 28)
         laterButton.bezelStyle = .rounded
         laterButton.target = self
@@ -635,12 +1130,9 @@ private final class HUDUpdateModalOverlay: NSView {
         }
     }
 
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
-        true
-    }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override func scrollWheel(with event: NSEvent) {
-        // Swallow scroll events so lyrics underneath never scroll while modal is open
         let pt = convert(event.locationInWindow, from: nil)
         if cardEffect.frame.contains(pt), !notesScroll.isHidden {
             notesScroll.scrollWheel(with: event)
@@ -659,9 +1151,7 @@ private final class HUDUpdateModalOverlay: NSView {
         }
     }
 
-    @objc private func dismissTapped() {
-        LyricsCoreEngine.shared.dismissUpdateModal()
-    }
+    @objc private func dismissTapped() { LyricsCoreEngine.shared.dismissUpdateModal() }
 
     @objc private func laterOrCancelTapped() {
         if case .downloading = LyricsCoreEngine.shared.updateState {
@@ -671,46 +1161,70 @@ private final class HUDUpdateModalOverlay: NSView {
         }
     }
 
-    @objc private func updateNowTapped() {
-        LyricsCoreEngine.shared.startDownloadAndInstall()
-    }
+    @objc private func updateNowTapped() { LyricsCoreEngine.shared.startDownloadAndInstall() }
 }
 
-// MARK: - Main Zero-SwiftUI HUD Content View (480 x 240)
+// MARK: - Main Zero-SwiftUI HUD Content View (480 x 240 — Apple HIG Left-Column Reflow)
 
 @MainActor
 final class HUDContentView: NSView {
     let lyricsView = HUDLyricsView(frame: NSRect(x: 176, y: 16, width: 286, height: 208))
 
-    private let artButton = ClickableAreaView(frame: NSRect(x: 29, y: 102, width: 120, height: 120))
+    // Left Column (Exact 240pt height: 16 top + 100 art + 6 + 32 info + 6 + 26 scrubber + 6 + 34 transport + 14 bottom)
+    private let artButton = ClickableAreaView(frame: NSRect(x: 39, y: 124, width: 100, height: 100))
     private let artContentLayer = CALayer()
     private let artImageLayer = CALayer()
     private let artPlaceholderLayer = CALayer()
     private let artSymbolLayer = CALayer()
+    private let sourceBadgeView = NSImageView(frame: NSRect(x: 121, y: 122, width: 20, height: 20))
 
-    private let trackInfoButton = ClickableAreaView(frame: NSRect(x: 18, y: 60, width: 142, height: 34))
+    private let trackInfoButton = ClickableAreaView(frame: NSRect(x: 16, y: 86, width: 146, height: 32))
     private let titleLabel = NSTextField(labelWithString: "No Music Playing")
     private let artistLabel = NSTextField(labelWithString: "Open any music app")
 
-    private let prevBtn = TactileCircleButton(frame: NSRect(x: 34, y: 18, width: 32, height: 32), symbolName: "backward.fill", iconSize: 15)
-    private let playPauseBtn = TactileCircleButton(frame: NSRect(x: 70, y: 15, width: 38, height: 38), symbolName: "play.fill", iconSize: 20)
-    private let nextBtn = TactileCircleButton(frame: NSRect(x: 112, y: 18, width: 32, height: 32), symbolName: "forward.fill", iconSize: 15)
+    private let scrubber = HUDTimelineScrubber(frame: NSRect(x: 20, y: 54, width: 138, height: 26))
 
-    private let topControlsContainer = NSView(frame: NSRect(x: 400, y: 194, width: 72, height: 38))
-    private let settingsBtn = GlassIconCircleButton(frame: NSRect(x: 6, y: 6, width: 26, height: 26), symbolName: "ellipsis", pointSize: 12, weight: .bold)
-    private let closeBtn = GlassIconCircleButton(frame: NSRect(x: 40, y: 6, width: 26, height: 26), symbolName: "chevron.up", pointSize: 10, weight: .bold)
+    private let prevBtn = TactileCircleButton(frame: NSRect(x: 38, y: 16, width: 30, height: 30), symbolName: "backward.fill", iconSize: 14)
+    private let playPauseBtn = TactileCircleButton(frame: NSRect(x: 72, y: 14, width: 34, height: 34), symbolName: "play.fill", iconSize: 18)
+    private let nextBtn = TactileCircleButton(frame: NSRect(x: 110, y: 16, width: 30, height: 30), symbolName: "forward.fill", iconSize: 14)
+
+    // Auto-Fading Top-Right Controls: [Pin] [Settings] [Close]
+    private let topControlsContainer = NSView(frame: NSRect(x: 366, y: 194, width: 106, height: 38))
+    private let pinBtn = GlassIconCircleButton(frame: NSRect(x: 6, y: 6, width: 26, height: 26), symbolName: "pin", pointSize: 11, weight: .semibold)
+    private let settingsBtn = GlassIconCircleButton(frame: NSRect(x: 40, y: 6, width: 26, height: 26), symbolName: "ellipsis", pointSize: 12, weight: .bold)
+    private let closeBtn = GlassIconCircleButton(frame: NSRect(x: 74, y: 6, width: 26, height: 26), symbolName: "chevron.up", pointSize: 10, weight: .bold)
+
+    // Quick Lyrics Offset Pill (shown when offset != 0 or hovering)
+    private let offsetPill = NSView(frame: NSRect(x: 176, y: 202, width: 84, height: 20))
+    private let offsetMinusBtn = NSButton(frame: NSRect(x: 2, y: 0, width: 20, height: 20))
+    private let offsetValueBtn = NSButton(frame: NSRect(x: 22, y: 0, width: 40, height: 20))
+    private let offsetPlusBtn = NSButton(frame: NSRect(x: 62, y: 0, width: 20, height: 20))
+
+    // Non-Blocking Frosted Micro-Toast
+    private let toastView = NSView(frame: NSRect(x: 215, y: 18, width: 210, height: 24))
+    private let toastLabel = NSTextField(labelWithString: "")
+    private var toastTimer: Timer?
+
     private var hudTrackingAreaRef: NSTrackingArea?
     private var controlsFadeTimer: Timer?
     private var isTopControlsVisible: Bool = false
+    private var isPinned: Bool = false
 
     private var updateModal: HUDUpdateModalOverlay?
+    private var browserSyncModal: HUDBrowserSyncOverlay?
     private var lastArtworkRevision = -1
     private var lastIsPlaying = false
+    private var lastSourceBadgeID = ""
     private var hasInitializedPlayState = false
 
-    override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
-        true
+    var hasActiveModal: Bool {
+        updateModal != nil || browserSyncModal != nil
     }
+
+    var onTogglePin: (() -> Void)?
+    var onTemporaryPinForSetup: (() -> Void)?
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -730,18 +1244,21 @@ final class HUDContentView: NSView {
         wantsLayer = true
         layer?.backgroundColor = NSColor.clear.cgColor
 
-        // 1. Left Column: Album Art (120 x 120)
+        let modalCheck: () -> Bool = { [weak self] in self?.hasActiveModal ?? false }
+
+        // 1. Left Column: Album Art (100 x 100) + Source App Badge
         artButton.wantsLayer = true
         artButton.layer?.masksToBounds = false
+        artButton.isOverlayBlocking = modalCheck
 
         artContentLayer.bounds = artButton.bounds
         artContentLayer.anchorPoint = CGPoint(x: 0.5, y: 0.5)
         artContentLayer.position = CGPoint(x: artButton.bounds.width / 2.0, y: artButton.bounds.height / 2.0)
-        artContentLayer.cornerRadius = 14
+        artContentLayer.cornerRadius = 12
         artContentLayer.cornerCurve = .continuous
         artContentLayer.masksToBounds = true
         artContentLayer.borderWidth = 0.5
-        artContentLayer.borderColor = NSColor.white.withAlphaComponent(0.12).cgColor
+        artContentLayer.borderColor = NSColor.white.withAlphaComponent(0.14).cgColor
         artButton.layer?.addSublayer(artContentLayer)
 
         let grad = CAGradientLayer()
@@ -758,7 +1275,7 @@ final class HUDContentView: NSView {
         artSymbolLayer.contentsScale = scale
         artSymbolLayer.contents = rasterizeRetinaSymbol(
             "play.fill",
-            pointSize: 36,
+            pointSize: 32,
             weight: .regular,
             color: NSColor.white.withAlphaComponent(0.45),
             canvasSize: artButton.bounds.size,
@@ -774,15 +1291,28 @@ final class HUDContentView: NSView {
         artContentLayer.addSublayer(artImageLayer)
         addSubview(artButton)
 
+        // Active Source App Badge pinned to bottom-right corner of Album Art
+        sourceBadgeView.wantsLayer = true
+        sourceBadgeView.imageScaling = .scaleProportionallyUpOrDown
+        sourceBadgeView.layer?.cornerRadius = 5.5
+        sourceBadgeView.layer?.cornerCurve = .continuous
+        sourceBadgeView.layer?.masksToBounds = true
+        sourceBadgeView.layer?.borderWidth = 1.5
+        sourceBadgeView.layer?.borderColor = NSColor(white: 0.12, alpha: 0.92).cgColor
+        sourceBadgeView.layer?.backgroundColor = NSColor(white: 0.14, alpha: 0.95).cgColor
+        sourceBadgeView.isHidden = true
+        addSubview(sourceBadgeView)
+
         // Clickable Track Info
-        titleLabel.frame = NSRect(x: 0, y: 16, width: 142, height: 18)
+        trackInfoButton.isOverlayBlocking = modalCheck
+        titleLabel.frame = NSRect(x: 0, y: 15, width: 146, height: 17)
         titleLabel.alignment = .center
         titleLabel.font = NSFont.systemFont(ofSize: 13, weight: .bold)
         titleLabel.textColor = .white
         titleLabel.lineBreakMode = .byTruncatingTail
         trackInfoButton.addSubview(titleLabel)
 
-        artistLabel.frame = NSRect(x: 0, y: 0, width: 142, height: 15)
+        artistLabel.frame = NSRect(x: 0, y: 0, width: 146, height: 14)
         artistLabel.alignment = .center
         artistLabel.font = NSFont.systemFont(ofSize: 11, weight: .medium)
         artistLabel.textColor = NSColor.white.withAlphaComponent(0.70)
@@ -790,14 +1320,28 @@ final class HUDContentView: NSView {
         trackInfoButton.addSubview(artistLabel)
         addSubview(trackInfoButton)
 
-        // Click handlers on art & track info
         let hasTrackCheck: () -> Bool = { LyricsCoreEngine.shared.currentTrack != nil }
         artButton.isClickEnabled = hasTrackCheck
         artButton.onClick = { [weak self] in self?.handleActivateMusicApp() }
         trackInfoButton.isClickEnabled = hasTrackCheck
         trackInfoButton.onClick = { [weak self] in self?.handleActivateMusicApp() }
 
+        // Interactive Timeline Scrubber
+        scrubber.isOverlayBlocking = modalCheck
+        scrubber.onCommitSeek = { [weak self] target in
+            if !MusicIPCBridge.shared.seek(to: target) {
+                self?.showToast("Seek unavailable for this player")
+            }
+        }
+        scrubber.onEnableSyncTapped = { [weak self] in
+            self?.showBrowserSyncSetup()
+        }
+        addSubview(scrubber)
+
         // Playback Controls
+        prevBtn.isOverlayBlocking = modalCheck
+        playPauseBtn.isOverlayBlocking = modalCheck
+        nextBtn.isOverlayBlocking = modalCheck
         prevBtn.onClick = { MusicIPCBridge.shared.previousTrack() }
         playPauseBtn.onClick = { MusicIPCBridge.shared.playPause() }
         nextBtn.onClick = { MusicIPCBridge.shared.nextTrack() }
@@ -806,21 +1350,65 @@ final class HUDContentView: NSView {
         addSubview(nextBtn)
 
         // 2. Right Column: Virtualized 60 FPS Lyrics Stream
-        lyricsView.onSeek = { idx, line in
-            let engine = LyricsCoreEngine.shared
-            let seekTime: Double
-            if line.time > 0 {
-                seekTime = line.time
-            } else {
-                let dur = engine.currentTrack?.duration ?? 180.0
-                seekTime = (Double(idx) / Double(max(1, engine.lyrics.count))) * dur
+        lyricsView.isOverlayBlocking = modalCheck
+        lyricsView.onSeek = { _, line in
+            let eng = LyricsCoreEngine.shared
+            let seekTime = max(0, line.time - eng.lyricsOffset)
+            if MusicIPCBridge.shared.seek(to: seekTime) {
+                NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
             }
-            MusicIPCBridge.shared.seek(to: seekTime)
+        }
+        lyricsView.onNonSeekableLineClick = { [weak self] _, line, optionHeld in
+            guard let self else { return }
+            let eng = LyricsCoreEngine.shared
+            if optionHeld || !eng.activeCapabilities.contains(.requiresBrowserJS) {
+                eng.syncLyricsToLine(line)
+                NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+                self.showToast("✓ Synced lyrics to this line")
+            } else {
+                self.showBrowserSyncSetup()
+            }
+        }
+        lyricsView.onSyncToLine = { [weak self] line in
+            let eng = LyricsCoreEngine.shared
+            eng.syncLyricsToLine(line)
             NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+            if eng.activeClockMode == .exact {
+                let sign = eng.lyricsOffset >= 0 ? "+" : ""
+                self?.showToast(String(format: "✓ Synced (%@%.1fs)", sign, eng.lyricsOffset))
+            } else {
+                self?.showToast("✓ Lyrics anchored to line")
+            }
+        }
+        lyricsView.onCopiedText = { [weak self] msg in
+            self?.showToast(msg)
         }
         addSubview(lyricsView)
 
-        // 3. Top Right Buttons (Hidden by default; smoothly fade in on HUD hover & auto-fade out after 2.0s idle)
+        // 3. Quick Lyrics Offset Pill (top-left of lyrics column when offset != 0)
+        offsetPill.wantsLayer = true
+        offsetPill.layer?.backgroundColor = NSColor(white: 0.12, alpha: 0.78).cgColor
+        offsetPill.layer?.cornerRadius = 10
+        offsetPill.layer?.borderWidth = 0.5
+        offsetPill.layer?.borderColor = NSColor.white.withAlphaComponent(0.18).cgColor
+        offsetPill.isHidden = true
+
+        for (btn, title, sel) in [
+            (offsetMinusBtn, "−", #selector(offsetMinusTapped)),
+            (offsetValueBtn, "0.0s", #selector(offsetResetTapped)),
+            (offsetPlusBtn, "+", #selector(offsetPlusTapped))
+        ] {
+            btn.isBordered = false
+            btn.title = title
+            btn.font = NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .semibold)
+            btn.contentTintColor = NSColor.white.withAlphaComponent(0.90)
+            btn.target = self
+            btn.action = sel
+            offsetPill.addSubview(btn)
+        }
+        addSubview(offsetPill)
+
+        // 4. Top-Right Auto-Fade Controls: [Pin] [Settings] [Close]
         topControlsContainer.wantsLayer = true
         topControlsContainer.layer?.backgroundColor = NSColor.clear.cgColor
         topControlsContainer.alphaValue = 0.0
@@ -833,11 +1421,20 @@ final class HUDContentView: NSView {
                 self.scheduleTopControlsFadeOut()
             }
         }
+        pinBtn.isOverlayBlocking = modalCheck
+        settingsBtn.isOverlayBlocking = modalCheck
+        closeBtn.isOverlayBlocking = modalCheck
+        pinBtn.onHoverChange = onBtnHover
         settingsBtn.onHoverChange = onBtnHover
         closeBtn.onHoverChange = onBtnHover
 
+        pinBtn.toolTip = "Pin HUD Always on Top (P)"
+        settingsBtn.toolTip = "Settings (⌘,)"
+        closeBtn.toolTip = "Close HUD (Esc)"
+
+        pinBtn.onClick = { [weak self] in self?.onTogglePin?() }
         settingsBtn.onClick = { [weak self] in
-            guard let self = self else { return }
+            guard let self else { return }
             self.controlsFadeTimer?.invalidate()
             self.controlsFadeTimer = nil
             SettingsMenuController.shared.showMenu(anchoredTo: self.settingsBtn)
@@ -846,9 +1443,26 @@ final class HUDContentView: NSView {
         closeBtn.onClick = {
             NotificationCenter.default.post(name: Notification.Name("ClosePopover"), object: nil)
         }
+
+        topControlsContainer.addSubview(pinBtn)
         topControlsContainer.addSubview(settingsBtn)
         topControlsContainer.addSubview(closeBtn)
         addSubview(topControlsContainer)
+
+        // 5. Non-Blocking Micro-Toast
+        toastView.wantsLayer = true
+        toastView.layer?.backgroundColor = NSColor(white: 0.10, alpha: 0.88).cgColor
+        toastView.layer?.cornerRadius = 12
+        toastView.layer?.borderWidth = 0.5
+        toastView.layer?.borderColor = NSColor.white.withAlphaComponent(0.22).cgColor
+        toastView.alphaValue = 0.0
+        toastView.isHidden = true
+        toastLabel.frame = NSRect(x: 10, y: 4, width: 190, height: 15)
+        toastLabel.font = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
+        toastLabel.textColor = .white
+        toastLabel.alignment = .center
+        toastView.addSubview(toastLabel)
+        addSubview(toastView)
 
         // Observe RustCore notifications
         let nc = NotificationCenter.default
@@ -857,16 +1471,19 @@ final class HUDContentView: NSView {
         nc.addObserver(self, selector: #selector(handleArtworkChanged), name: LyricsCoreEngine.artworkDidChangeNotification, object: nil)
         nc.addObserver(self, selector: #selector(handlePlayStateChanged), name: LyricsCoreEngine.playStateDidChangeNotification, object: nil)
         nc.addObserver(self, selector: #selector(handleUpdateStateChanged), name: LyricsCoreEngine.updateStateDidChangeNotification, object: nil)
+        nc.addObserver(self, selector: #selector(handleOffsetChanged), name: LyricsCoreEngine.lyricsOffsetDidChangeNotification, object: nil)
+        nc.addObserver(self, selector: #selector(handleCapabilitiesChanged), name: LyricsCoreEngine.capabilitiesDidChangeNotification, object: nil)
+        nc.addObserver(self, selector: #selector(handleOpenBrowserSync), name: Notification.Name("OpenBrowserSyncSetup"), object: nil)
 
         refreshAll()
         refreshUpdateModal()
     }
 
+    // MARK: - Hover Auto-Fade Controls & Pin State
+
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        if let existing = hudTrackingAreaRef {
-            removeTrackingArea(existing)
-        }
+        if let existing = hudTrackingAreaRef { removeTrackingArea(existing) }
         let area = NSTrackingArea(
             rect: bounds,
             options: [.mouseEnteredAndExited, .mouseMoved, .activeInKeyWindow, .inVisibleRect],
@@ -878,13 +1495,14 @@ final class HUDContentView: NSView {
     }
 
     override func mouseEntered(with event: NSEvent) {
-        guard !LyricsCoreEngine.shared.showUpdateModal else { return }
+        guard !hasActiveModal else { return }
         revealTopControls(scheduleFadeOut: true)
     }
 
     override func mouseMoved(with event: NSEvent) {
-        guard !LyricsCoreEngine.shared.showUpdateModal else { return }
-        revealTopControls(scheduleFadeOut: !(settingsBtn.isPointerInside || closeBtn.isPointerInside))
+        guard !hasActiveModal else { return }
+        let overBtn = pinBtn.isPointerInside || settingsBtn.isPointerInside || closeBtn.isPointerInside
+        revealTopControls(scheduleFadeOut: !overBtn)
     }
 
     override func mouseExited(with event: NSEvent) {
@@ -901,6 +1519,9 @@ final class HUDContentView: NSView {
                 ctx.duration = 0.18
                 ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
                 topControlsContainer.animator().alphaValue = 1.0
+                settingsBtn.animator().alphaValue = 1.0
+                closeBtn.animator().alphaValue = 1.0
+                pinBtn.animator().alphaValue = 1.0
             }
         }
         if scheduleFadeOut {
@@ -914,7 +1535,7 @@ final class HUDContentView: NSView {
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     guard let self else { return }
-                    if self.settingsBtn.isPointerInside || self.closeBtn.isPointerInside || SettingsMenuController.isPresentingModal {
+                    if self.pinBtn.isPointerInside || self.settingsBtn.isPointerInside || self.closeBtn.isPointerInside || SettingsMenuController.isPresentingModal {
                         return
                     }
                     self.fadeOutTopControls(duration: 0.45)
@@ -928,12 +1549,19 @@ final class HUDContentView: NSView {
     private func fadeOutTopControls(duration: TimeInterval) {
         controlsFadeTimer?.invalidate()
         controlsFadeTimer = nil
-        guard isTopControlsVisible || topControlsContainer.alphaValue > 0.01 else { return }
         isTopControlsVisible = false
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = duration
             ctx.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
-            topControlsContainer.animator().alphaValue = 0.0
+            if isPinned {
+                // Keep subtle Pin indicator visible when pinned while Settings/Close vanish
+                topControlsContainer.animator().alphaValue = 1.0
+                pinBtn.animator().alphaValue = 0.50
+                settingsBtn.animator().alphaValue = 0.0
+                closeBtn.animator().alphaValue = 0.0
+            } else {
+                topControlsContainer.animator().alphaValue = 0.0
+            }
         }
     }
 
@@ -941,18 +1569,164 @@ final class HUDContentView: NSView {
         controlsFadeTimer?.invalidate()
         controlsFadeTimer = nil
         isTopControlsVisible = false
-        topControlsContainer.alphaValue = 0.0
+        if isPinned {
+            topControlsContainer.alphaValue = 1.0
+            pinBtn.alphaValue = 0.50
+            settingsBtn.alphaValue = 0.0
+            closeBtn.alphaValue = 0.0
+        } else {
+            topControlsContainer.alphaValue = 0.0
+        }
     }
 
+    func setPinnedUI(_ pinned: Bool) {
+        self.isPinned = pinned
+        let accent = NSColor(calibratedRed: 0.40, green: 0.82, blue: 1.0, alpha: 1.0)
+        pinBtn.setSymbol(pinned ? "pin.fill" : "pin", tint: pinned ? accent : NSColor.white.withAlphaComponent(0.92), activeBorder: pinned)
+        if pinned {
+            showToast("Pinned Always on Top (Drag to move)")
+        } else {
+            showToast("HUD Unpinned")
+        }
+    }
+
+    func pulsePlayPauseButton() {
+        playPauseBtn.pulse()
+    }
+
+    func openSettingsMenu() {
+        revealTopControls(scheduleFadeOut: false)
+        SettingsMenuController.shared.showMenu(anchoredTo: settingsBtn)
+        scheduleTopControlsFadeOut()
+    }
+
+    func showToast(_ message: String, duration: TimeInterval = 1.6) {
+        toastTimer?.invalidate()
+        toastLabel.stringValue = message
+        toastView.isHidden = false
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.16
+            toastView.animator().alphaValue = 1.0
+        }
+        let t = Timer.scheduledTimer(withTimeInterval: duration, repeats: false) { [weak self] _ in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    NSAnimationContext.runAnimationGroup({ ctx in
+                        ctx.duration = 0.28
+                        self.toastView.animator().alphaValue = 0.0
+                    }, completionHandler: {
+                        Task { @MainActor [weak self] in
+                            if (self?.toastView.alphaValue ?? 0) < 0.05 {
+                                self?.toastView.isHidden = true
+                            }
+                        }
+                    })
+                }
+            }
+        }
+        toastTimer = t
+        RunLoop.main.add(t, forMode: .common)
+    }
+
+    // MARK: - Browser Sync Onboarding Modal
+
+    func showBrowserSyncSetup(forBundleID bundleID: String? = nil) {
+        let bid = bundleID ?? LyricsCoreEngine.shared.activeSourceID
+        if browserSyncModal == nil {
+            let overlay = HUDBrowserSyncOverlay(frame: bounds)
+            overlay.onDismiss = { [weak self] in self?.dismissBrowserSyncModal() }
+            overlay.onOpenBrowser = { [weak self] in
+                self?.onTemporaryPinForSetup?()
+                MusicIPCBridge.shared.activateMusicApp()
+            }
+            overlay.onSyncUnlocked = { [weak self] in
+                self?.dismissBrowserSyncModal()
+                self?.showToast("✓ Full Sync & Seeking Ready")
+            }
+            addSubview(overlay)
+            browserSyncModal = overlay
+        }
+        browserSyncModal?.configure(forBundleID: bid)
+    }
+
+    func dismissBrowserSyncModal() {
+        browserSyncModal?.removeFromSuperview()
+        browserSyncModal = nil
+    }
+
+    func dismissActiveModalIfAny() -> Bool {
+        if browserSyncModal != nil {
+            dismissBrowserSyncModal()
+            return true
+        }
+        if updateModal != nil {
+            switch LyricsCoreEngine.shared.updateState {
+            case .downloading, .installing:
+                return true
+            default:
+                LyricsCoreEngine.shared.dismissUpdateModal()
+                return true
+            }
+        }
+        return false
+    }
+
+    // MARK: - Offset Controls
+
+    @objc private func offsetMinusTapped() {
+        LyricsCoreEngine.shared.adjustLyricsOffset(by: -0.5)
+        let v = LyricsCoreEngine.shared.lyricsOffset
+        showToast(String(format: "Lyrics Offset %@%.1fs", v >= 0 ? "+" : "", v))
+    }
+
+    @objc private func offsetPlusTapped() {
+        LyricsCoreEngine.shared.adjustLyricsOffset(by: 0.5)
+        let v = LyricsCoreEngine.shared.lyricsOffset
+        showToast(String(format: "Lyrics Offset %@%.1fs", v >= 0 ? "+" : "", v))
+    }
+
+    @objc private func offsetResetTapped() {
+        LyricsCoreEngine.shared.setLyricsOffset(0.0)
+        showToast("Lyrics Offset Reset (0.0s)")
+    }
+
+    private func refreshOffsetPill() {
+        let offset = LyricsCoreEngine.shared.lyricsOffset
+        if abs(offset) >= 0.05 && LyricsCoreEngine.shared.currentTrack != nil {
+            let sign = offset > 0 ? "+" : ""
+            offsetValueBtn.title = String(format: "%@%.1fs", sign, offset)
+            offsetPill.isHidden = false
+        } else {
+            offsetPill.isHidden = true
+        }
+    }
+
+    // MARK: - Event Handlers & 60 FPS Scrubber Tick
+
     @objc private func handleTrackChanged() { refreshAll() }
-    @objc private func handleLyricsChanged() { lyricsView.invalidateLyricsAndScrollReset() }
+    @objc private func handleLyricsChanged() { lyricsView.invalidateLyricsAndScrollReset(); tickScrubberNow() }
     @objc private func handleArtworkChanged() { refreshArtwork() }
     @objc private func handlePlayStateChanged() { refreshPlayState() }
     @objc private func handleUpdateStateChanged() { refreshUpdateModal() }
+    @objc private func handleOffsetChanged() { refreshOffsetPill() }
+    @objc private func handleCapabilitiesChanged() { tickScrubberNow() }
+    @objc private func handleOpenBrowserSync() { showBrowserSyncSetup() }
 
     @objc private func handleActivateMusicApp() {
         MusicIPCBridge.shared.activateMusicApp()
         NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
+    }
+
+    func tickScrubberNow() {
+        let eng = LyricsCoreEngine.shared
+        scrubber.update(
+            currentTime: eng.currentTime(),
+            duration: eng.effectiveDuration(),
+            capabilities: eng.activeCapabilities,
+            clockMode: eng.activeClockMode,
+            hasTrack: eng.currentTrack != nil
+        )
     }
 
     func refreshAll() {
@@ -961,17 +1735,36 @@ final class HUDContentView: NSView {
             titleLabel.stringValue = track.name
             artistLabel.stringValue = track.artist.isEmpty ? track.sourceDisplayName : track.artist
             let appLabel = track.sourceDisplayName
-            artButton.toolTip = "Click to open in \(appLabel)"
-            trackInfoButton.toolTip = "Click to open in \(appLabel)"
+            let tip = "\(track.name) — \(track.artist.isEmpty ? appLabel : track.artist)\nClick to open in \(appLabel)"
+            artButton.toolTip = tip
+            trackInfoButton.toolTip = tip
+            refreshSourceBadge(bundleID: track.sourceID)
         } else {
             titleLabel.stringValue = "No Music Playing"
             artistLabel.stringValue = "Open any music app"
             artButton.toolTip = nil
             trackInfoButton.toolTip = nil
+            sourceBadgeView.isHidden = true
+            lastSourceBadgeID = ""
         }
         refreshArtwork()
         refreshPlayState()
+        refreshOffsetPill()
+        tickScrubberNow()
         lyricsView.invalidateLyricsAndScrollReset()
+    }
+
+    private func refreshSourceBadge(bundleID: String) {
+        guard bundleID != lastSourceBadgeID else { return }
+        lastSourceBadgeID = bundleID
+        if let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
+            let icon = NSWorkspace.shared.icon(forFile: appURL.path)
+            icon.size = NSSize(width: 20, height: 20)
+            sourceBadgeView.image = icon
+            sourceBadgeView.isHidden = false
+        } else {
+            sourceBadgeView.isHidden = true
+        }
     }
 
     override func viewDidMoveToWindow() {
@@ -990,7 +1783,7 @@ final class HUDContentView: NSView {
         artImageLayer.contentsScale = scale
         artSymbolLayer.contents = rasterizeRetinaSymbol(
             "play.fill",
-            pointSize: 36,
+            pointSize: 32,
             weight: .regular,
             color: NSColor.white.withAlphaComponent(0.45),
             canvasSize: artButton.bounds.size,
@@ -1027,7 +1820,7 @@ final class HUDContentView: NSView {
         lastIsPlaying = playing
         playPauseBtn.updateSymbol(playing ? "pause.fill" : "play.fill")
 
-        let targetScale: CGFloat = playing ? 1.0 : 0.92
+        let targetScale: CGFloat = playing ? 1.0 : 0.93
         let toTransform = CATransform3DMakeScale(targetScale, targetScale, 1.0)
         if !animate {
             CATransaction.begin()

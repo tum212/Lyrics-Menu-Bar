@@ -400,6 +400,8 @@ pub extern "C" fn lyrics_core_lyrics_fetch(
     track: *const c_char,
     artist: *const c_char,
     album: *const c_char,
+    duration: f64,
+    is_strict_music_source: bool,
     ctx: usize,
     callback: Option<LyricsReadyCallback>,
 ) -> bool {
@@ -410,7 +412,8 @@ pub extern "C" fn lyrics_core_lyrics_fetch(
         let t = unsafe { cstr_to_string(track) };
         let a = unsafe { cstr_to_string(artist) };
         let al = unsafe { cstr_to_string(album) };
-        core.lyrics.fetch_lyrics(&t, &a, &al, ctx, callback)
+        core.lyrics
+            .fetch_lyrics(&t, &a, &al, duration, is_strict_music_source, ctx, callback)
     }))
     .unwrap_or(false)
 }
@@ -423,6 +426,16 @@ pub extern "C" fn lyrics_core_lyrics_is_loading(handle: *const LyricsCoreHandle)
             .unwrap_or(false)
     }))
     .unwrap_or(false)
+}
+
+#[no_mangle]
+pub extern "C" fn lyrics_core_lyrics_get_status(handle: *const LyricsCoreHandle) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        unsafe { handle.as_ref() }
+            .map(|c| c.lyrics.get_status() as i32)
+            .unwrap_or(0)
+    }))
+    .unwrap_or(0)
 }
 
 #[no_mangle]
@@ -454,6 +467,9 @@ pub extern "C" fn lyrics_core_playback_update(
     position: f64,
     is_playing: bool,
     source_id: *const c_char,
+    playback_rate: f64,
+    capabilities: u32,
+    clock_mode: i32,
     now_mono: f64,
     now_unix: f64,
 ) -> CFfiPlaybackDelta {
@@ -477,8 +493,17 @@ pub extern "C" fn lyrics_core_playback_update(
             source_id: src.clone(),
         };
         let mut pb = core.playback.lock().unwrap_or_else(|e| e.into_inner());
-        let delta: PlaybackDelta =
-            pb.update_playback_state(track, position, is_playing, src, now_mono, now_unix);
+        let delta: PlaybackDelta = pb.update_playback_state(
+            track,
+            position,
+            is_playing,
+            src,
+            playback_rate,
+            capabilities,
+            crate::playback::ClockMode::from_i32(clock_mode),
+            now_mono,
+            now_unix,
+        );
 
         CFfiPlaybackDelta {
             track_changed: delta.track_changed,
@@ -529,6 +554,21 @@ pub extern "C" fn lyrics_core_playback_current_time(
 }
 
 #[no_mangle]
+pub extern "C" fn lyrics_core_playback_lyrics_time(
+    handle: *mut LyricsCoreHandle,
+    now_mono: f64,
+) -> f64 {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(core) = (unsafe { handle.as_ref() }) else {
+            return 0.0;
+        };
+        let mut pb = core.playback.lock().unwrap_or_else(|e| e.into_inner());
+        pb.lyrics_time(now_mono)
+    }))
+    .unwrap_or(0.0)
+}
+
+#[no_mangle]
 pub extern "C" fn lyrics_core_playback_seek_local(
     handle: *mut LyricsCoreHandle,
     target_time: f64,
@@ -538,6 +578,33 @@ pub extern "C" fn lyrics_core_playback_seek_local(
         if let Some(core) = unsafe { handle.as_ref() } {
             let mut pb = core.playback.lock().unwrap_or_else(|e| e.into_inner());
             pb.seek_local(target_time, now_mono);
+        }
+    }));
+}
+
+#[no_mangle]
+pub extern "C" fn lyrics_core_playback_reanchor_local(
+    handle: *mut LyricsCoreHandle,
+    target_time: f64,
+    now_mono: f64,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Some(core) = unsafe { handle.as_ref() } {
+            let mut pb = core.playback.lock().unwrap_or_else(|e| e.into_inner());
+            pb.reanchor_local(target_time, now_mono);
+        }
+    }));
+}
+
+#[no_mangle]
+pub extern "C" fn lyrics_core_playback_set_lyrics_offset(
+    handle: *mut LyricsCoreHandle,
+    offset_secs: f64,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Some(core) = unsafe { handle.as_ref() } {
+            let mut pb = core.playback.lock().unwrap_or_else(|e| e.into_inner());
+            pb.set_lyrics_offset(offset_secs);
         }
     }));
 }
@@ -576,7 +643,7 @@ pub extern "C" fn lyrics_core_playback_hud_active_index(
         let (time, dur) = {
             let mut pb = core.playback.lock().unwrap_or_else(|e| e.into_inner());
             let d = pb.current_track.as_ref().map(|t| t.duration).unwrap_or(100.0);
-            let t = pb.current_time(now_mono);
+            let t = pb.lyrics_time(now_mono);
             (t, d)
         };
         let (idx, unsynced) = PlaybackEngine::resolve_hud_active_index(&lines, time, dur);

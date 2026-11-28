@@ -49,7 +49,6 @@ private final class YouTubeOEmbedResolver: @unchecked Sendable {
         let rawAuthor = (json["author_name"] as? String) ?? ""
         let thumb = json["thumbnail_url"] as? String
 
-        // If title itself is "Artist - Track" (e.g. label upload), split it; otherwise use author_name (Art Track / Topic)
         var resolvedTitle = WebMusicDomainParser.cleanTrackDecorators(rawTitle)
         var resolvedArtist = WebMusicDomainParser.cleanArtistDecorators(rawAuthor)
         if let dash = rawTitle.range(of: " - ") {
@@ -75,15 +74,24 @@ private final class YouTubeOEmbedResolver: @unchecked Sendable {
     }
 }
 
-// MARK: - Playback Snapshot Produced by Any Detection Layer
+// MARK: - Stable Browser Tab Handle & Playback Snapshot
+
+public struct BrowserTabHandle: Equatable, Sendable {
+    public let canonicalBundleID: String
+    public let runningBundleID: String
+    public let windowID: Int
+    public let tabIndex: Int
+    public let url: String
+    public let isSafari: Bool
+}
 
 private struct PlayerSnapshot: Sendable {
     let track: TrackModel
     let position: Double
     let isPlaying: Bool
     let priority: Int
-    let layerRank: Int // 3 = Native/LocalAPI, 2 = MediaRemote, 1 = Browser/Window+Audio
-    let isApproximateClock: Bool // true when only window/tab title + CoreAudio active output is available
+    let layerRank: Int // 3 = Native/LocalAPI, 2 = BrowserJS/MediaRemote, 1 = Title+Audio Fallback
+    let browserTab: BrowserTabHandle?
 }
 
 // MARK: - Single Dedicated Serial AppleScript Executor (Zero Concurrent NSAppleScript!)
@@ -93,14 +101,20 @@ private final class OSAScriptExecutor: @unchecked Sendable {
 
     private let queue = DispatchQueue(label: "com.lyricsmenubar.ipc.osa", qos: .utility)
     private var compiledScripts: [String: NSAppleScript] = [:]
-    /// Cooldown backoff on -1743 (never permanently locks out an app once the user clicks Allow!)
     private var deniedUntil: [String: Date] = [:]
-    private var browserJSBlockedBundleIDs: Set<String> = []
+    /// Short 8s timed backoff (NEVER permanently locks out Safari/Chrome after user enables JS!)
+    private var jsBlockedUntil: [String: Date] = [:]
 
     func clearDenial(for bundleID: String) {
         queue.async {
             self.deniedUntil.removeValue(forKey: bundleID)
-            self.browserJSBlockedBundleIDs.remove(bundleID)
+            self.jsBlockedUntil.removeValue(forKey: bundleID)
+        }
+    }
+
+    func clearAllJSBackoffs() {
+        queue.async {
+            self.jsBlockedUntil.removeAll()
         }
     }
 
@@ -153,7 +167,6 @@ private final class OSAScriptExecutor: @unchecked Sendable {
         if let error {
             let errNum = (error[NSAppleScript.errorNumber] as? NSNumber)?.intValue ?? 0
             if errNum == -1743, let bid = bundleID {
-                // Short 12s backoff so we don't spam OS prompts, while recovering automatically right after Allow
                 deniedUntil[bid] = Date().addingTimeInterval(12.0)
             }
             return nil
@@ -164,12 +177,19 @@ private final class OSAScriptExecutor: @unchecked Sendable {
         return output
     }
 
-    func isJSBlocked(for bundleID: String) -> Bool {
-        browserJSBlockedBundleIDs.contains(bundleID)
+    private func isJSBlockedLocked(for bundleID: String) -> Bool {
+        if let until = jsBlockedUntil[bundleID] {
+            return Date() < until
+        }
+        return false
     }
 
-    func markJSBlocked(for bundleID: String) {
-        browserJSBlockedBundleIDs.insert(bundleID)
+    private func markJSBlockedLocked(for bundleID: String) {
+        jsBlockedUntil[bundleID] = Date().addingTimeInterval(8.0)
+    }
+
+    private func clearJSBlockedLocked(for bundleID: String) {
+        jsBlockedUntil.removeValue(forKey: bundleID)
     }
 
     // MARK: - Native Player Pollers (Called on `queue`)
@@ -215,6 +235,7 @@ private final class OSAScriptExecutor: @unchecked Sendable {
         let position = output.atIndex(8)?.doubleValue ?? 0.0
         guard !name.isEmpty else { return (nil, false) }
 
+        let caps: PlayerCapabilities = duration > 0 ? .fullNative : [.exactClock, .canControlPlayback]
         let track = TrackModel(
             id: id.isEmpty ? "spotify:\(name)-\(artist)" : id,
             name: name,
@@ -224,9 +245,13 @@ private final class OSAScriptExecutor: @unchecked Sendable {
             duration: duration,
             sourceID: "com.spotify.client",
             sourceDisplayName: "Spotify",
-            audioBundleID: "com.spotify.client"
+            audioBundleID: "com.spotify.client",
+            capabilities: caps,
+            clockMode: .exact,
+            playbackRate: 1.0,
+            isStrictMusicSource: true
         )
-        return (PlayerSnapshot(track: track, position: position, isPlaying: state == "playing", priority: 100, layerRank: 3, isApproximateClock: false), false)
+        return (PlayerSnapshot(track: track, position: position, isPlaying: state == "playing", priority: 100, layerRank: 3, browserTab: nil), false)
     }
 
     func pollAppleMusicLocked() -> (snapshot: PlayerSnapshot?, isNotRunning: Bool) {
@@ -279,6 +304,7 @@ private final class OSAScriptExecutor: @unchecked Sendable {
         let state = (output.atIndex(7)?.stringValue ?? "").lowercased()
         guard !name.isEmpty else { return (nil, false) }
 
+        let caps: PlayerCapabilities = duration > 0 ? .fullNative : [.exactClock, .canControlPlayback]
         let track = TrackModel(
             id: persistentId.isEmpty ? "apple:\(name)-\(artist)" : persistentId,
             name: name,
@@ -287,9 +313,13 @@ private final class OSAScriptExecutor: @unchecked Sendable {
             duration: duration,
             sourceID: "com.apple.Music",
             sourceDisplayName: "Apple Music",
-            audioBundleID: "com.apple.Music"
+            audioBundleID: "com.apple.Music",
+            capabilities: caps,
+            clockMode: .exact,
+            playbackRate: 1.0,
+            isStrictMusicSource: true
         )
-        return (PlayerSnapshot(track: track, position: position, isPlaying: state == "playing", priority: 98, layerRank: 3, isApproximateClock: false), false)
+        return (PlayerSnapshot(track: track, position: position, isPlaying: state == "playing", priority: 98, layerRank: 3, browserTab: nil), false)
     }
 
     func pollSwinsianLocked() -> (snapshot: PlayerSnapshot?, isNotRunning: Bool) {
@@ -336,9 +366,11 @@ private final class OSAScriptExecutor: @unchecked Sendable {
             duration: duration,
             sourceID: "com.swinsian.Swinsian",
             sourceDisplayName: "Swinsian",
-            audioBundleID: "com.swinsian.Swinsian"
+            audioBundleID: "com.swinsian.Swinsian",
+            capabilities: .fullNative,
+            clockMode: .exact
         )
-        return (PlayerSnapshot(track: track, position: position, isPlaying: state == "playing", priority: 94, layerRank: 3, isApproximateClock: false), false)
+        return (PlayerSnapshot(track: track, position: position, isPlaying: state == "playing", priority: 94, layerRank: 3, browserTab: nil), false)
     }
 
     func pollVOXLocked() -> (snapshot: PlayerSnapshot?, isNotRunning: Bool) {
@@ -383,9 +415,11 @@ private final class OSAScriptExecutor: @unchecked Sendable {
             duration: duration,
             sourceID: "com.coppertino.Vox",
             sourceDisplayName: "VOX",
-            audioBundleID: "com.coppertino.Vox"
+            audioBundleID: "com.coppertino.Vox",
+            capabilities: .fullNative,
+            clockMode: .exact
         )
-        return (PlayerSnapshot(track: track, position: position, isPlaying: isPlaying, priority: 92, layerRank: 3, isApproximateClock: false), false)
+        return (PlayerSnapshot(track: track, position: position, isPlaying: isPlaying, priority: 92, layerRank: 3, browserTab: nil), false)
     }
 
     func pollVLCLocked() -> (snapshot: PlayerSnapshot?, isNotRunning: Bool) {
@@ -422,6 +456,7 @@ private final class OSAScriptExecutor: @unchecked Sendable {
         let parsed = WebMusicDomainParser.parseTitle(cleanedFile, appDisplayName: "VLC")
         let trackName = parsed?.trackName ?? cleanedFile
         let artistName = parsed?.artistName ?? ""
+        let caps: PlayerCapabilities = duration > 0 ? .fullNative : [.exactClock, .canControlPlayback]
 
         let track = TrackModel(
             id: "vlc:\(trackName)-\(artistName)",
@@ -431,148 +466,23 @@ private final class OSAScriptExecutor: @unchecked Sendable {
             duration: duration,
             sourceID: "org.videolan.vlc",
             sourceDisplayName: "VLC",
-            audioBundleID: "org.videolan.vlc"
+            audioBundleID: "org.videolan.vlc",
+            capabilities: caps,
+            clockMode: .exact
         )
-        return (PlayerSnapshot(track: track, position: position, isPlaying: isPlaying, priority: 76, layerRank: 3, isApproximateClock: false), false)
+        return (PlayerSnapshot(track: track, position: position, isPlaying: isPlaying, priority: 76, layerRank: 3, browserTab: nil), false)
     }
 
-    // MARK: - Layer 3: Sanctioned Browser Tab & MediaSession Poller (Called on `queue`)
+    // MARK: - Layer 2/3: Multi-Tab Browser Poller + Universal Web Player JS Engine
 
-    func pollBrowserLocked(descriptor: PlayerDescriptor, runningBundleID: String, isAudioActive: Bool) -> PlayerSnapshot? {
-        let isSafari = (descriptor.driver == .safariBrowser)
-        let listScript: String
-        if isSafari {
-            listScript = """
-            if application id "\(runningBundleID)" is running then
-                tell application id "\(runningBundleID)"
-                    set outList to {}
-                    repeat with w in windows
-                        try
-                            set activeTab to current tab of w
-                            set activeURL to URL of activeTab
-                            set activeTitle to name of activeTab
-                            set end of outList to {"ACTIVE", activeURL, activeTitle}
-                        end try
-                        try
-                            repeat with t in tabs of w
-                                set u to URL of t
-                                set n to name of t
-                                if u is not missing value then
-                                    set end of outList to {"TAB", u, n}
-                                end if
-                            end repeat
-                        end try
-                    end repeat
-                    return outList
-                end tell
-            end if
-            """
-        } else {
-            listScript = """
-            if application id "\(runningBundleID)" is running then
-                tell application id "\(runningBundleID)"
-                    set outList to {}
-                    repeat with w in windows
-                        try
-                            set activeTab to active tab of w
-                            set activeURL to URL of activeTab
-                            set activeTitle to title of activeTab
-                            set end of outList to {"ACTIVE", activeURL, activeTitle}
-                        end try
-                        try
-                            repeat with t in tabs of w
-                                set u to URL of t
-                                set n to title of t
-                                if u is not missing value then
-                                    set end of outList to {"TAB", u, n}
-                                end if
-                            end repeat
-                        end try
-                    end repeat
-                    return outList
-                end tell
-            end if
-            """
-        }
-
-        guard let output = executeLocked(key: "tabs_\(runningBundleID)", source: listScript, bundleID: runningBundleID),
-              output.numberOfItems > 0 else {
-            return nil
-        }
-
-        var bestCandidate: (url: String, title: String, service: String, match: WebMusicMatch, isActiveTab: Bool)?
-        for idx in 1...output.numberOfItems {
-            guard let item = output.atIndex(idx), item.numberOfItems >= 3 else { continue }
-            let kind = item.atIndex(1)?.stringValue ?? ""
-            let url = item.atIndex(2)?.stringValue ?? ""
-            let title = item.atIndex(3)?.stringValue ?? ""
-            guard let service = WebMusicDomainParser.serviceName(forURL: url) else { continue }
-            guard let match = WebMusicDomainParser.parseTitle(title, urlString: url, appDisplayName: service) else { continue }
-            let isActive = (kind == "ACTIVE")
-            if bestCandidate == nil || (isActive && !(bestCandidate?.isActiveTab ?? false)) {
-                bestCandidate = (url, title, service, match, isActive)
-            }
-            if isActive { break }
-        }
-
-        guard let found = bestCandidate else { return nil }
-
-        // 1. Enrich YouTube / YouTube Music via official public oEmbed (resolves exact Artist + Artwork even on single-title Art Tracks!)
-        var finalTrack = found.match.trackName
-        var finalArtist = found.match.artistName
-        var finalAlbum = found.match.albumName
-        var artworkURL: String?
-        var duration: Double = 0
-        var position: Double = 0
-        var isPlaying = isAudioActive
-        var approxClock = true
-
-        if let videoID = WebMusicDomainParser.extractYouTubeVideoID(from: found.url),
-           let oembed = YouTubeOEmbedResolver.shared.resolveSync(videoID: videoID) {
-            if !oembed.title.isEmpty { finalTrack = oembed.title }
-            if !oembed.artist.isEmpty { finalArtist = oembed.artist }
-            if let art = oembed.artworkURL { artworkURL = art }
-        }
-
-        // 2. Optionally enrich with exact MediaSession / <video>/<audio> timing when user enabled "Allow JavaScript from Apple Events"
-        if !isJSBlocked(for: runningBundleID) {
-            if let jsData = queryBrowserMediaSessionLocked(
-                runningBundleID: runningBundleID,
-                isSafari: isSafari,
-                targetURL: found.url
-            ) {
-                if !jsData.title.isEmpty { finalTrack = jsData.title }
-                if !jsData.artist.isEmpty { finalArtist = jsData.artist }
-                if !jsData.album.isEmpty { finalAlbum = jsData.album }
-                if !jsData.artworkURL.isEmpty { artworkURL = jsData.artworkURL }
-                if jsData.duration > 0 { duration = jsData.duration }
-                if jsData.position >= 0 && jsData.hasMediaElement {
-                    position = jsData.position
-                    isPlaying = !jsData.paused
-                    approxClock = false
-                }
-            }
-        }
-
-        let track = TrackModel(
-            id: "web:\(descriptor.id):\(finalTrack.lowercased())-\(finalArtist.lowercased())",
-            name: finalTrack,
-            artist: finalArtist,
-            album: finalAlbum,
-            artworkURL: artworkURL,
-            duration: duration,
-            sourceID: descriptor.id,
-            sourceDisplayName: "\(found.service) (\(descriptor.displayName))",
-            audioBundleID: runningBundleID
-        )
-        return PlayerSnapshot(
-            track: track,
-            position: position,
-            isPlaying: isPlaying,
-            priority: descriptor.priority + (isAudioActive ? 15 : 0),
-            layerRank: approxClock ? 1 : 2,
-            isApproximateClock: approxClock
-        )
+    private struct RawBrowserTab {
+        let winID: Int
+        let tabIndex: Int
+        let url: String
+        let title: String
+        let service: String
+        let match: WebMusicMatch
+        let isActiveTab: Bool
     }
 
     private struct BrowserJSState {
@@ -582,69 +492,454 @@ private final class OSAScriptExecutor: @unchecked Sendable {
         let artworkURL: String
         let position: Double
         let duration: Double
+        let playbackRate: Double
         let paused: Bool
+        let muted: Bool
+        let isAd: Bool
+        let isLive: Bool
+        let isTransitioning: Bool
         let hasMediaElement: Bool
+        let canSeek: Bool
+        let nonMusicCategory: Bool
     }
 
-    private func queryBrowserMediaSessionLocked(
+    /// Unified JS probe covering YouTube (#movie_player + ad/SPA/genre), YTM, Spotify Web, Apple Music (MusicKit + Shadow DOM), SoundCloud, TIDAL Web, Deezer.
+    private static let universalProbeJS: String = """
+    (function(){try{
+      function findMedia(root){
+        var list=[];
+        if(!root) return list;
+        var els=root.querySelectorAll('video,audio');
+        for(var i=0;i<els.length;i++) list.push(els[i]);
+        var all=root.querySelectorAll('*');
+        for(var j=0;j<all.length;j++){if(all[j].shadowRoot) list=list.concat(findMedia(all[j].shadowRoot));}
+        return list;
+      }
+      function parseClock(s){
+        if(!s) return -1;
+        var parts=String(s).trim().replace(/^-/,'').split(':').map(Number);
+        if(parts.some(isNaN)) return -1;
+        if(parts.length===2) return parts[0]*60+parts[1];
+        if(parts.length===3) return parts[0]*3600+parts[1]*60+parts[2];
+        return -1;
+      }
+      var host=location.hostname.toLowerCase();
+      var ms=navigator.mediaSession&&navigator.mediaSession.metadata;
+      var t=ms&&ms.title?ms.title:'', a=ms&&ms.artist?ms.artist:'', al=ms&&ms.album?ms.album:'';
+      var art='';
+      if(ms&&ms.artwork&&ms.artwork.length){art=ms.artwork[ms.artwork.length-1].src||'';}
+      var p=-1, d=0, r=1, pa=true, mu=false, ad=false, lv=false, tr=false, hm=false, cs=false, nm=false;
+
+      if(host.indexOf('youtube.com')!==-1){
+        var mp=document.getElementById('movie_player');
+        if(mp){
+          ad=mp.classList.contains('ad-showing')||mp.classList.contains('ad-interrupting')||!!document.querySelector('.ytp-ad-player-overlay,.ytp-ad-player-overlay-layout');
+          if(typeof mp.getCurrentTime==='function'){
+            p=Number(mp.getCurrentTime()); d=Number(mp.getDuration());
+            r=typeof mp.getPlaybackRate==='function'?Number(mp.getPlaybackRate()):1;
+            var st=typeof mp.getPlayerState==='function'?Number(mp.getPlayerState()):-1;
+            pa=(st!==1 && st!==3);
+            mu=typeof mp.isMuted==='function'?!!mp.isMuted():false;
+            hm=true; cs=(isFinite(d)&&d>0&&!ad);
+            var vd=typeof mp.getVideoData==='function'?mp.getVideoData():null;
+            if(vd){
+              lv=!!vd.isLive; if(lv) cs=false;
+              var urlV=new URLSearchParams(location.search).get('v');
+              if(urlV && vd.video_id && vd.video_id!==urlV) tr=true;
+            }
+          }
+        }
+        if(host.indexOf('music.youtube.com')===-1){
+          var gMeta=document.querySelector('meta[itemprop="genre"]');
+          var g=gMeta?String(gMeta.content||''):'';
+          var hasMC=!!document.querySelector('ytd-horizontal-card-list-renderer,a[href*="music.youtube.com"]');
+          if(g && g.toLowerCase()!=='music' && !hasMC && !/topic$|vevo$/i.test(a)) nm=true;
+        }
+      }
+      if(!hm && host.indexOf('music.apple.com')!==-1 && window.MusicKit){
+        try{
+          var mk=window.MusicKit.getInstance();
+          if(mk){
+            p=Number(mk.currentPlaybackTime); d=Number(mk.currentPlaybackDuration);
+            pa=!mk.isPlaying; hm=true; cs=(isFinite(d)&&d>0);
+            var item=mk.nowPlayingItem;
+            if(item&&item.attributes){
+              t=item.attributes.name||t; a=item.attributes.artistName||a; al=item.attributes.albumName||al;
+            }
+          }
+        }catch(e){}
+      }
+      if(!hm){
+        var media=findMedia(document);
+        var m=media.find(function(e){return !e.paused&&isFinite(e.duration)&&e.duration>0;})||media.find(function(e){return isFinite(e.duration)&&e.duration>0;})||media[0];
+        if(m){
+          p=isFinite(m.currentTime)?m.currentTime:-1;
+          d=isFinite(m.duration)?m.duration:0;
+          r=isFinite(m.playbackRate)&&m.playbackRate>0?m.playbackRate:1;
+          pa=!!m.paused; mu=!!m.muted||m.volume===0; hm=true; cs=(isFinite(d)&&d>0);
+        }
+      }
+      if(!hm && host.indexOf('open.spotify.com')!==-1){
+        var pe=document.querySelector('[data-testid="playback-position"]');
+        var de=document.querySelector('[data-testid="playback-duration"]');
+        var pb=document.querySelector('[data-testid="control-button-playpause"]');
+        p=parseClock(pe&&pe.textContent); d=parseClock(de&&de.textContent);
+        if(p>=0 && d>0){
+          hm=true; cs=!!document.querySelector('[data-testid="progress-bar"]');
+          var lbl=(pb&&pb.getAttribute('aria-label')||'').toLowerCase();
+          pa=(lbl.indexOf('play')!==-1 && lbl.indexOf('pause')===-1);
+        }
+      }
+      if(!hm && host.indexOf('soundcloud.com')!==-1){
+        var sc=document.querySelector('.playbackTimeline__progressWrapper[role="progressbar"]');
+        var scPlay=document.querySelector('.playControl');
+        if(sc){
+          p=Number(sc.getAttribute('aria-valuenow')||-1); d=Number(sc.getAttribute('aria-valuemax')||0);
+          if(p>=0 && d>0){hm=true; cs=true; pa=!(scPlay&&scPlay.classList.contains('playing'));}
+        }
+      }
+      return JSON.stringify({t:t,a:a,al:al,art:art,p:p,d:d,r:r,pa:pa,mu:mu,ad:ad,lv:lv,tr:tr,hm:hm,cs:cs,nm:nm});
+    }catch(e){return '';}})()
+    """
+
+    func pollBrowserLocked(
+        descriptor: PlayerDescriptor,
+        runningBundleID: String,
+        isAudioActive: Bool,
+        stickyTab: BrowserTabHandle?
+    ) -> PlayerSnapshot? {
+        let isSafari = (descriptor.driver == .safariBrowser)
+        let listScript: String
+        if isSafari {
+            listScript = """
+            if application id "\(runningBundleID)" is running then
+                tell application id "\(runningBundleID)"
+                    set outList to {}
+                    repeat with w in windows
+                        try
+                            set wid to id of w
+                            set curTab to current tab of w
+                            set curURL to ""
+                            try
+                                set curURL to URL of curTab
+                            end try
+                            set tIdx to 0
+                            repeat with t in tabs of w
+                                set tIdx to tIdx + 1
+                                try
+                                    set u to URL of t
+                                    set n to name of t
+                                    if u is not missing value then
+                                        set isAct to (u is curURL)
+                                        set end of outList to {wid, tIdx, isAct, u, n}
+                                    end if
+                                end try
+                            end repeat
+                        end try
+                    end repeat
+                    return outList
+                end tell
+            end if
+            """
+        } else {
+            listScript = """
+            if application id "\(runningBundleID)" is running then
+                tell application id "\(runningBundleID)"
+                    set outList to {}
+                    repeat with w in windows
+                        try
+                            set wid to id of w
+                            set actIdx to active tab index of w
+                            set tIdx to 0
+                            repeat with t in tabs of w
+                                set tIdx to tIdx + 1
+                                try
+                                    set u to URL of t
+                                    set n to title of t
+                                    if u is not missing value then
+                                        set isAct to (tIdx is actIdx)
+                                        set end of outList to {wid, tIdx, isAct, u, n}
+                                    end if
+                                end try
+                            end repeat
+                        end try
+                    end repeat
+                    return outList
+                end tell
+            end if
+            """
+        }
+
+        guard let output = executeLocked(key: "tabs2_\(runningBundleID)", source: listScript, bundleID: runningBundleID),
+              output.numberOfItems > 0 else {
+            return nil
+        }
+
+        var musicTabs: [RawBrowserTab] = []
+        for idx in 1...output.numberOfItems {
+            guard let item = output.atIndex(idx), item.numberOfItems >= 5 else { continue }
+            let wid = Int(item.atIndex(1)?.int32Value ?? 0)
+            let tIdx = Int(item.atIndex(2)?.int32Value ?? 1)
+            let isAct = item.atIndex(3)?.booleanValue ?? false
+            let url = item.atIndex(4)?.stringValue ?? ""
+            let title = item.atIndex(5)?.stringValue ?? ""
+            guard let service = WebMusicDomainParser.serviceName(forURL: url) else { continue }
+            guard let match = WebMusicDomainParser.parseTitle(title, urlString: url, appDisplayName: service) else { continue }
+            musicTabs.append(RawBrowserTab(winID: wid, tabIndex: tIdx, url: url, title: title, service: service, match: match, isActiveTab: isAct))
+        }
+        guard !musicTabs.isEmpty else { return nil }
+
+        // Probe JS across candidate tabs when JS isn't in 8s backoff
+        var probed: [(tab: RawBrowserTab, js: BrowserJSState?)] = []
+        let jsBlockedNow = isJSBlockedLocked(for: runningBundleID)
+        var observedJSBlocked = jsBlockedNow
+
+        if !jsBlockedNow {
+            // Prioritize active & sticky tabs (cap at 5 music tabs per poll to stay ultra-fast)
+            let ordered = musicTabs.sorted { a, b in
+                let aSticky = (stickyTab?.windowID == a.winID && stickyTab?.tabIndex == a.tabIndex)
+                let bSticky = (stickyTab?.windowID == b.winID && stickyTab?.tabIndex == b.tabIndex)
+                if aSticky != bSticky { return aSticky }
+                if a.isActiveTab != b.isActiveTab { return a.isActiveTab }
+                return false
+            }.prefix(5)
+
+            for tab in ordered {
+                let (jsState, blocked) = queryTabJSLocked(
+                    runningBundleID: runningBundleID,
+                    isSafari: isSafari,
+                    windowID: tab.winID,
+                    tabIndex: tab.tabIndex
+                )
+                if blocked {
+                    observedJSBlocked = true
+                    break
+                }
+                probed.append((tab, jsState))
+                if let js = jsState, !js.paused && !js.muted && !js.isAd {
+                    break
+                }
+            }
+        }
+
+        // Rank multi-tab candidates: Playing && !Ad && !Muted > Playing > Sticky > Active Tab
+        let chosen: (tab: RawBrowserTab, js: BrowserJSState?)
+        if !probed.isEmpty {
+            chosen = probed.max { lhs, rhs in
+                func score(_ item: (tab: RawBrowserTab, js: BrowserJSState?)) -> Int {
+                    var s = 0
+                    if let js = item.js, js.hasMediaElement {
+                        if !js.paused && !js.muted && !js.isAd { s += 1000 }
+                        else if !js.paused && !js.isAd { s += 500 }
+                        else if js.isAd { s += 150 }
+                    }
+                    if stickyTab?.windowID == item.tab.winID && stickyTab?.tabIndex == item.tab.tabIndex { s += 80 }
+                    if item.tab.isActiveTab { s += 40 }
+                    return s
+                }
+                return score(lhs) < score(rhs)
+            }!
+        } else {
+            let bestTab = musicTabs.first(where: { $0.isActiveTab }) ?? musicTabs[0]
+            chosen = (bestTab, nil)
+        }
+
+        let tab = chosen.tab
+        let js = chosen.js
+
+        // If YouTube SPA is mid-transition between videos, skip 1 cycle rather than polluting the new song with old time
+        if js?.isTransitioning == true {
+            return nil
+        }
+
+        // If YouTube DOM reports a non-music video category (e.g. Autos/Reviews/Podcasts), ignore cleanly
+        if js?.nonMusicCategory == true {
+            return nil
+        }
+
+        var finalTrack = tab.match.trackName
+        var finalArtist = tab.match.artistName
+        var finalAlbum = tab.match.albumName
+        var artworkURL: String?
+        var duration: Double = 0
+        var position: Double = 0
+        var playbackRate: Double = 1.0
+        var isPlaying = isAudioActive
+        var clockMode: ClockMode = .approximate
+        var caps: PlayerCapabilities = observedJSBlocked ? .approxBrowserNoJS : .approxWindowOnly
+
+        let videoID = WebMusicDomainParser.extractYouTubeVideoID(from: tab.url)
+        if let videoID, let oembed = YouTubeOEmbedResolver.shared.resolveSync(videoID: videoID) {
+            if !oembed.title.isEmpty { finalTrack = oembed.title }
+            if !oembed.artist.isEmpty { finalArtist = oembed.artist }
+            if let art = oembed.artworkURL { artworkURL = art }
+        }
+
+        if let js {
+            if !js.title.isEmpty { finalTrack = WebMusicDomainParser.cleanTrackDecorators(js.title) }
+            if !js.artist.isEmpty { finalArtist = WebMusicDomainParser.cleanArtistDecorators(js.artist) }
+            if !js.album.isEmpty { finalAlbum = js.album }
+            if !js.artworkURL.isEmpty { artworkURL = js.artworkURL }
+            if js.duration > 0 { duration = js.duration }
+            if js.playbackRate > 0 { playbackRate = js.playbackRate }
+            if js.hasMediaElement && js.position >= 0 {
+                position = js.position
+                isPlaying = !js.paused
+                clockMode = .exact
+                caps = [.exactClock, .canControlPlayback, .hasPlaybackRate]
+                if js.canSeek && !js.isAd && !js.isLive {
+                    caps.insert(.canSeek)
+                }
+                if js.isAd {
+                    caps.insert(.isAdPlaying)
+                }
+            }
+        }
+
+        let trackID: String
+        if let videoID {
+            trackID = "yt:\(videoID)"
+        } else {
+            trackID = "web:\(descriptor.id):\(finalTrack.lowercased())-\(finalArtist.lowercased())"
+        }
+
+        let isStandardYouTube = tab.url.lowercased().contains("youtube.com/watch")
+            && !tab.url.lowercased().contains("music.youtube.com")
+
+        let track = TrackModel(
+            id: trackID,
+            name: finalTrack,
+            artist: finalArtist,
+            album: finalAlbum,
+            artworkURL: artworkURL,
+            duration: duration,
+            sourceID: descriptor.id,
+            sourceDisplayName: "\(tab.service) (\(descriptor.displayName))",
+            audioBundleID: runningBundleID,
+            capabilities: caps,
+            clockMode: clockMode,
+            playbackRate: playbackRate,
+            isStrictMusicSource: !isStandardYouTube
+        )
+        let handle = BrowserTabHandle(
+            canonicalBundleID: descriptor.id,
+            runningBundleID: runningBundleID,
+            windowID: tab.winID,
+            tabIndex: tab.tabIndex,
+            url: tab.url,
+            isSafari: isSafari
+        )
+        return PlayerSnapshot(
+            track: track,
+            position: position,
+            isPlaying: isPlaying,
+            priority: descriptor.priority + (isPlaying ? 20 : 0),
+            layerRank: (clockMode == .exact) ? 2 : 1,
+            browserTab: handle
+        )
+    }
+
+    private func queryTabJSLocked(
         runningBundleID: String,
         isSafari: Bool,
-        targetURL: String
-    ) -> BrowserJSState? {
-        let escapedURL = targetURL.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
-        let js = "(function(){try{var ms=navigator.mediaSession&&navigator.mediaSession.metadata;var m=Array.from(document.querySelectorAll('video,audio')).find(function(e){return !e.paused&&e.duration>0;})||document.querySelector('video,audio');var art='';if(ms&&ms.artwork&&ms.artwork.length){art=ms.artwork[ms.artwork.length-1].src||'';}return JSON.stringify({t:ms&&ms.title?ms.title:'',a:ms&&ms.artist?ms.artist:'',al:ms&&ms.album?ms.album:'',art:art,p:m&&isFinite(m.currentTime)?m.currentTime:-1,d:m&&isFinite(m.duration)?m.duration:0,pa:m?!!m.paused:true,hm:!!m});}catch(e){return '';}})()"
-        let escapedJS = js.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+        windowID: Int,
+        tabIndex: Int
+    ) -> (state: BrowserJSState?, jsBlocked: Bool) {
+        let escapedJS = Self.universalProbeJS
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
 
         let scriptSrc: String
         if isSafari {
             scriptSrc = """
             tell application id "\(runningBundleID)"
-                repeat with w in windows
-                    repeat with t in tabs of w
-                        if (URL of t) is "\(escapedURL)" then
-                            return do JavaScript "\(escapedJS)" in t
-                        end if
-                    end repeat
-                end repeat
+                return do JavaScript "\(escapedJS)" in tab \(tabIndex) of window id \(windowID)
             end tell
             """
         } else {
             scriptSrc = """
             tell application id "\(runningBundleID)"
-                repeat with w in windows
-                    repeat with t in tabs of w
-                        if (URL of t) is "\(escapedURL)" then
-                            return execute t javascript "\(escapedJS)"
-                        end if
-                    end repeat
-                end repeat
+                return execute tab \(tabIndex) of window id \(windowID) javascript "\(escapedJS)"
             end tell
             """
         }
 
-        guard let script = NSAppleScript(source: scriptSrc) else { return nil }
+        guard let script = NSAppleScript(source: scriptSrc) else { return (nil, false) }
         var err: NSDictionary?
         let out = script.executeAndReturnError(&err)
-        if err != nil {
-            // Browser has "Allow JavaScript from Apple Events" disabled — remember so we don't retry every 2s
-            markJSBlocked(for: runningBundleID)
-            return nil
+        if let err {
+            let msg = (err[NSAppleScript.errorMessage] as? String)?.lowercased() ?? ""
+            let num = (err[NSAppleScript.errorNumber] as? NSNumber)?.intValue ?? 0
+            // Discriminate "Allow JavaScript from Apple Events" disabled vs transient tab-closed errors
+            if msg.contains("javascript") || msg.contains("apple events") || num == 12 {
+                markJSBlockedLocked(for: runningBundleID)
+                return (nil, true)
+            }
+            if num == -1743 {
+                deniedUntil[runningBundleID] = Date().addingTimeInterval(12.0)
+            }
+            return (nil, false)
         }
+
+        clearJSBlockedLocked(for: runningBundleID)
         guard let json = out.stringValue, !json.isEmpty,
               let data = json.data(using: .utf8),
               let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return nil
+            return (nil, false)
         }
-        return BrowserJSState(
+        return (BrowserJSState(
             title: dict["t"] as? String ?? "",
             artist: dict["a"] as? String ?? "",
             album: dict["al"] as? String ?? "",
             artworkURL: dict["art"] as? String ?? "",
             position: (dict["p"] as? NSNumber)?.doubleValue ?? -1,
             duration: (dict["d"] as? NSNumber)?.doubleValue ?? 0,
+            playbackRate: (dict["r"] as? NSNumber)?.doubleValue ?? 1.0,
             paused: (dict["pa"] as? Bool) ?? true,
-            hasMediaElement: (dict["hm"] as? Bool) ?? false
-        )
+            muted: (dict["mu"] as? Bool) ?? false,
+            isAd: (dict["ad"] as? Bool) ?? false,
+            isLive: (dict["lv"] as? Bool) ?? false,
+            isTransitioning: (dict["tr"] as? Bool) ?? false,
+            hasMediaElement: (dict["hm"] as? Bool) ?? false,
+            canSeek: (dict["cs"] as? Bool) ?? false,
+            nonMusicCategory: (dict["nm"] as? Bool) ?? false
+        ), false)
+    }
+
+    /// Executes a targeted control command (seek / playPause / next / previous) directly on the exact background browser tab.
+    func executeBrowserControlLocked(tab: BrowserTabHandle, actionJS: String) -> Bool {
+        let escapedJS = actionJS
+            .replacingOccurrences(of: "\n", with: " ")
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        let scriptSrc: String
+        if tab.isSafari {
+            scriptSrc = """
+            tell application id "\(tab.runningBundleID)"
+                do JavaScript "\(escapedJS)" in tab \(tab.tabIndex) of window id \(tab.windowID)
+            end tell
+            """
+        } else {
+            scriptSrc = """
+            tell application id "\(tab.runningBundleID)"
+                execute tab \(tab.tabIndex) of window id \(tab.windowID) javascript "\(escapedJS)"
+            end tell
+            """
+        }
+        guard let script = NSAppleScript(source: scriptSrc) else { return false }
+        var err: NSDictionary?
+        _ = script.executeAndReturnError(&err)
+        if let err {
+            let msg = (err[NSAppleScript.errorMessage] as? String)?.lowercased() ?? ""
+            let num = (err[NSAppleScript.errorNumber] as? NSNumber)?.intValue ?? 0
+            if msg.contains("javascript") || msg.contains("apple events") || num == 12 {
+                markJSBlockedLocked(for: tab.runningBundleID)
+            }
+            return false
+        }
+        clearJSBlockedLocked(for: tab.runningBundleID)
+        return true
     }
 }
 
@@ -674,10 +969,10 @@ private enum LocalHTTPPlayerClient {
         let elapsed = (json["elapsedSeconds"] as? NSNumber)?.doubleValue ?? 0
         let duration = (json["songDuration"] as? NSNumber)?.doubleValue ?? 0
         let artURL = (json["imageSrc"] as? String)
-        let videoId = (json["videoId"] as? String) ?? "\(title)-\(artist)"
+        let videoId = (json["videoId"] as? String) ?? ""
 
         let track = TrackModel(
-            id: "ytm:\(videoId)",
+            id: videoId.isEmpty ? "ytm:\(title)-\(artist)" : "yt:\(videoId)",
             name: WebMusicDomainParser.cleanTrackDecorators(title),
             artist: WebMusicDomainParser.cleanArtistDecorators(artist),
             album: album,
@@ -685,9 +980,11 @@ private enum LocalHTTPPlayerClient {
             duration: duration,
             sourceID: descriptor.id,
             sourceDisplayName: descriptor.displayName,
-            audioBundleID: runningBundleID
+            audioBundleID: runningBundleID,
+            capabilities: .fullNative,
+            clockMode: .exact
         )
-        return PlayerSnapshot(track: track, position: elapsed, isPlaying: !isPaused, priority: descriptor.priority, layerRank: 3, isApproximateClock: false)
+        return PlayerSnapshot(track: track, position: elapsed, isPlaying: !isPaused, priority: descriptor.priority, layerRank: 3, browserTab: nil)
     }
 
     static func pollYTMDesktop(port: UInt16, descriptor: PlayerDescriptor, runningBundleID: String) async -> PlayerSnapshot? {
@@ -704,14 +1001,14 @@ private enum LocalHTTPPlayerClient {
         let album = (video["album"] as? String) ?? ""
         let duration = (video["durationSeconds"] as? NSNumber)?.doubleValue ?? 0
         let player = json["player"] as? [String: Any]
-        let trackState = (player?["trackState"] as? NSNumber)?.intValue ?? 0 // 1 = playing
+        let trackState = (player?["trackState"] as? NSNumber)?.intValue ?? 0
         let position = (player?["videoProgress"] as? NSNumber)?.doubleValue ?? 0
         let thumbs = video["thumbnails"] as? [[String: Any]]
         let artURL = thumbs?.last?["url"] as? String
-        let vid = (video["id"] as? String) ?? "\(title)-\(artist)"
+        let vid = (video["id"] as? String) ?? ""
 
         let track = TrackModel(
-            id: "ytmd:\(vid)",
+            id: vid.isEmpty ? "ytmd:\(title)-\(artist)" : "yt:\(vid)",
             name: WebMusicDomainParser.cleanTrackDecorators(title),
             artist: WebMusicDomainParser.cleanArtistDecorators(artist),
             album: album,
@@ -719,9 +1016,11 @@ private enum LocalHTTPPlayerClient {
             duration: duration,
             sourceID: descriptor.id,
             sourceDisplayName: descriptor.displayName,
-            audioBundleID: runningBundleID
+            audioBundleID: runningBundleID,
+            capabilities: .fullNative,
+            clockMode: .exact
         )
-        return PlayerSnapshot(track: track, position: position, isPlaying: trackState == 1, priority: descriptor.priority, layerRank: 3, isApproximateClock: false)
+        return PlayerSnapshot(track: track, position: position, isPlaying: trackState == 1, priority: descriptor.priority, layerRank: 3, browserTab: nil)
     }
 
     static func pollCider(port: UInt16, descriptor: PlayerDescriptor, runningBundleID: String) async -> PlayerSnapshot? {
@@ -754,9 +1053,11 @@ private enum LocalHTTPPlayerClient {
             duration: durMs / 1000.0,
             sourceID: descriptor.id,
             sourceDisplayName: descriptor.displayName,
-            audioBundleID: runningBundleID
+            audioBundleID: runningBundleID,
+            capabilities: .fullNative,
+            clockMode: .exact
         )
-        return PlayerSnapshot(track: track, position: pos, isPlaying: isPlaying, priority: descriptor.priority, layerRank: 3, isApproximateClock: false)
+        return PlayerSnapshot(track: track, position: pos, isPlaying: isPlaying, priority: descriptor.priority, layerRank: 3, browserTab: nil)
     }
 
     static func sendLocalControl(port: UInt16, path: String, body: [String: Any]? = nil) {
@@ -801,10 +1102,19 @@ private final class DirectMediaRemoteAdapter: @unchecked Sendable {
     private let clientBundleIDFn: ClientBundleIDFn?
     private let sendCommandFn: SendCommandFn?
 
-    /// Automatically stands down cleanly if macOS 15.4+/26 gates MediaRemote for third-party processes
     private var consecutiveEmptyCount: Int = 0
     private var lastProbeAttempt: Date = .distantPast
     private var isAvailable: Bool { getInfoFn != nil }
+
+    private struct MRInfoSnapshot: Sendable {
+        let title: String
+        let artist: String
+        let album: String
+        let duration: Double
+        let playbackRate: Double
+        let elapsed: Double
+        let artworkData: Data?
+    }
 
     private init() {
         let handle = dlopen("/System/Library/PrivateFrameworks/MediaRemote.framework/MediaRemote", RTLD_LAZY)
@@ -823,19 +1133,8 @@ private final class DirectMediaRemoteAdapter: @unchecked Sendable {
         }
     }
 
-    private struct MRInfoSnapshot: Sendable {
-        let title: String
-        let artist: String
-        let album: String
-        let duration: Double
-        let playbackRate: Double
-        let elapsed: Double
-        let artworkData: Data?
-    }
-
     func queryNowPlaying() async -> PlayerSnapshot? {
         guard isAvailable, let getInfo = getInfoFn else { return nil }
-        // If macOS 15.4+/26 gated MediaRemote, re-check only once every 60s to keep idle overhead near zero
         if consecutiveEmptyCount >= 4 && Date().timeIntervalSince(lastProbeAttempt) < 60.0 {
             return nil
         }
@@ -885,16 +1184,8 @@ private final class DirectMediaRemoteAdapter: @unchecked Sendable {
         }
         consecutiveEmptyCount = 0
 
-        let title = info.title
-        let artist = info.artist
-        let album = info.album
-        let duration = info.duration
-        let playbackRate = info.playbackRate
-        let elapsed = info.elapsed
-        let artworkData = info.artworkData
-
         let isPlayingFlag: Bool
-        if playbackRate > 0 {
+        if info.playbackRate > 0 {
             isPlayingFlag = true
         } else if let getIsPlaying = getIsPlayingFn {
             isPlayingFlag = await withCheckedContinuation { cont in
@@ -938,23 +1229,26 @@ private final class DirectMediaRemoteAdapter: @unchecked Sendable {
         let audioBID = clientBID.isEmpty ? sourceID : clientBID
 
         let track = TrackModel(
-            id: "mr:\(sourceID):\(title.lowercased())-\(artist.lowercased())",
-            name: WebMusicDomainParser.cleanTrackDecorators(title),
-            artist: WebMusicDomainParser.cleanArtistDecorators(artist),
-            album: album,
-            artworkData: artworkData,
-            duration: duration,
+            id: "mr:\(sourceID):\(info.title.lowercased())-\(info.artist.lowercased())",
+            name: WebMusicDomainParser.cleanTrackDecorators(info.title),
+            artist: WebMusicDomainParser.cleanArtistDecorators(info.artist),
+            album: info.album,
+            artworkData: info.artworkData,
+            duration: info.duration,
             sourceID: sourceID,
             sourceDisplayName: displayName,
-            audioBundleID: audioBID
+            audioBundleID: audioBID,
+            capabilities: [.exactClock, .canControlPlayback, .hasPlaybackRate],
+            clockMode: .exact,
+            playbackRate: info.playbackRate > 0 ? info.playbackRate : 1.0
         )
         return PlayerSnapshot(
             track: track,
-            position: max(0, elapsed),
+            position: max(0, info.elapsed),
             isPlaying: isPlayingFlag,
             priority: canonical?.priority ?? 78,
             layerRank: 2,
-            isApproximateClock: false
+            browserTab: nil
         )
     }
 
@@ -965,7 +1259,7 @@ private final class DirectMediaRemoteAdapter: @unchecked Sendable {
     }
 }
 
-// MARK: - Layer 3B: Sanctioned Window-Title + CoreAudio Active-Output Inspector (TIDAL, Deezer, Qobuz, Amazon, IINA, etc.)
+// MARK: - Layer 3B: Sanctioned Window-Title + CoreAudio Active-Output Inspector
 
 private enum WindowTitlePlayerInspector {
     static func inspect(descriptor: PlayerDescriptor, app: NSRunningApplication, isAudioActive: Bool) -> PlayerSnapshot? {
@@ -991,7 +1285,9 @@ private enum WindowTitlePlayerInspector {
                     duration: 0,
                     sourceID: descriptor.id,
                     sourceDisplayName: descriptor.displayName,
-                    audioBundleID: app.bundleIdentifier ?? descriptor.id
+                    audioBundleID: app.bundleIdentifier ?? descriptor.id,
+                    capabilities: .approxWindowOnly,
+                    clockMode: .approximate
                 )
                 return PlayerSnapshot(
                     track: track,
@@ -999,7 +1295,7 @@ private enum WindowTitlePlayerInspector {
                     isPlaying: isAudioActive,
                     priority: descriptor.priority + (isAudioActive ? 10 : 0),
                     layerRank: 1,
-                    isApproximateClock: true
+                    browserTab: nil
                 )
             }
         }
@@ -1017,8 +1313,7 @@ public final class MusicIPCBridge: NSObject {
     private var isPolling = false
     private var needsImmediateRepoll = false
     private var eventSequence: UInt64 = 0
-    private var lastObservedTrackIDForApproxClock: String = ""
-    private var approxTrackStartUptime: TimeInterval = 0
+    public private(set) var activeBrowserTab: BrowserTabHandle?
 
     public var sourceSelection: MusicSourceSelection {
         MusicSourceSelection(defaultsValue: UserDefaults.standard.string(forKey: AppSettingKey.musicSourceMode) ?? "Auto")
@@ -1044,6 +1339,15 @@ public final class MusicIPCBridge: NSObject {
         let wnc = NSWorkspace.shared.notificationCenter
         wnc.addObserver(self, selector: #selector(handleAppTerminated(_:)), name: NSWorkspace.didTerminateApplicationNotification, object: nil)
         wnc.addObserver(self, selector: #selector(handleAppLaunched(_:)), name: NSWorkspace.didLaunchApplicationNotification, object: nil)
+        // Live recovery: when user switches back from Safari/Chrome after ticking "Allow JS from Apple Events", clear JS backoff & re-poll immediately!
+        wnc.addObserver(self, selector: #selector(handleAppActivated(_:)), name: NSWorkspace.didActivateApplicationNotification, object: nil)
+    }
+
+    @objc private func handleAppActivated(_ notif: Notification) {
+        if LyricsCoreEngine.shared.activeCapabilities.contains(.requiresBrowserJS) {
+            OSAScriptExecutor.shared.clearAllJSBackoffs()
+            pollActivePlayer()
+        }
     }
 
     @objc private func handleAppTerminated(_ notif: Notification) {
@@ -1051,6 +1355,9 @@ public final class MusicIPCBridge: NSObject {
               let bid = app.bundleIdentifier else { return }
         let canonical = MusicSourceRegistry.shared.canonicalDescriptor(forBundleID: bid)?.id ?? bid
         let engine = LyricsCoreEngine.shared
+        if activeBrowserTab?.canonicalBundleID == canonical || activeBrowserTab?.runningBundleID == bid {
+            activeBrowserTab = nil
+        }
         if engine.activeSourceID == canonical || engine.activeAudioBundleID == bid {
             eventSequence &+= 1
             engine.handleStopped(sourceID: canonical, threshold: 0, isNotRunning: true)
@@ -1081,7 +1388,6 @@ public final class MusicIPCBridge: NSObject {
             return bid == sourceID
         case .auto:
             let eng = LyricsCoreEngine.shared
-            // A paused background app must NEVER hijack a different currently playing player!
             if !isPlaying && eng.isPlaying && eng.activeSourceID != sourceID {
                 return false
             }
@@ -1135,11 +1441,14 @@ public final class MusicIPCBridge: NSObject {
             duration: duration,
             sourceID: "com.spotify.client",
             sourceDisplayName: "Spotify",
-            audioBundleID: "com.spotify.client"
+            audioBundleID: "com.spotify.client",
+            capabilities: duration > 0 ? .fullNative : [.exactClock, .canControlPlayback],
+            clockMode: .exact
         )
 
+        activeBrowserTab = nil
         engine.updatePlaybackState(track: track, position: position, isPlaying: newIsPlaying)
-        ensurePollingInterval(isPlaying: newIsPlaying)
+        ensurePollingInterval(isPlaying: newIsPlaying, isBrowserActive: false)
 
         if existingArtwork == nil {
             Task {
@@ -1162,7 +1471,6 @@ public final class MusicIPCBridge: NSObject {
         let artist = (info["Artist"] as? String) ?? ""
         let album = (info["Album"] as? String) ?? ""
 
-        // Match AppleScript Persistent ID format when available so artwork lookup matches seamlessly
         var trackId = "apple:\(name)-\(artist)"
         if let pidNum = info["PersistentID"] as? NSNumber {
             trackId = String(format: "%016llX", pidNum.uint64Value)
@@ -1182,7 +1490,6 @@ public final class MusicIPCBridge: NSObject {
             && engine.currentTrack?.name == name
             && engine.currentTrack?.artist == artist)
 
-        // Preserve interpolated clock when Apple Music omits "Player Position" on play/pause notifications!
         let position: Double
         if let posNum = info["Player Position"] as? NSNumber {
             position = posNum.doubleValue
@@ -1210,10 +1517,13 @@ public final class MusicIPCBridge: NSObject {
             duration: duration,
             sourceID: "com.apple.Music",
             sourceDisplayName: "Apple Music",
-            audioBundleID: "com.apple.Music"
+            audioBundleID: "com.apple.Music",
+            capabilities: duration > 0 ? .fullNative : [.exactClock, .canControlPlayback],
+            clockMode: .exact
         )
+        activeBrowserTab = nil
         engine.updatePlaybackState(track: track, position: position, isPlaying: newIsPlaying)
-        ensurePollingInterval(isPlaying: newIsPlaying)
+        ensurePollingInterval(isPlaying: newIsPlaying, isBrowserActive: false)
     }
 
     @objc private func handleSwinsianNotification(_ notif: Notification) {
@@ -1228,13 +1538,20 @@ public final class MusicIPCBridge: NSObject {
         pollActivePlayer()
     }
 
-    // MARK: - Adaptive Polling Scheduler (2.0s active, 4.0s idle discovery for Universal apps)
+    // MARK: - Adaptive Polling Scheduler (1.2s browser active, 2.0s native active, 3.5s idle)
 
     private var currentPollInterval: TimeInterval = 2.0
 
-    private func ensurePollingInterval(isPlaying: Bool) {
-        let target: TimeInterval = isPlaying ? 2.0 : 3.5
-        if timer == nil || abs(currentPollInterval - target) > 0.1 {
+    private func ensurePollingInterval(isPlaying: Bool, isBrowserActive: Bool) {
+        let target: TimeInterval
+        if isPlaying && isBrowserActive {
+            target = 1.2
+        } else if isPlaying {
+            target = 2.0
+        } else {
+            target = 3.5
+        }
+        if timer == nil || abs(currentPollInterval - target) > 0.15 {
             scheduleTimer(interval: target)
         }
     }
@@ -1273,6 +1590,33 @@ public final class MusicIPCBridge: NSObject {
         pollActivePlayer()
     }
 
+    /// Explicitly retries Browser JS full-sync (called by Guided Setup Card's "Re-check" button) and reports whether Full Sync is now unlocked!
+    public func retryBrowserSync(forBundleID bundleID: String) async -> Bool {
+        OSAScriptExecutor.shared.clearDenial(for: bundleID)
+        let registry = MusicSourceRegistry.shared
+        guard let desc = registry.canonicalDescriptor(forBundleID: bundleID),
+              let app = registry.runningApp(for: desc) else {
+            return false
+        }
+        let runningBID = app.bundleIdentifier ?? desc.id
+        let sticky = self.activeBrowserTab
+        let snap = await OSAScriptExecutor.shared.runBlockAsync {
+            OSAScriptExecutor.shared.pollBrowserLocked(
+                descriptor: desc,
+                runningBundleID: runningBID,
+                isAudioActive: true,
+                stickyTab: sticky
+            )
+        }
+        if let snap {
+            self.activeBrowserTab = snap.browserTab
+            LyricsCoreEngine.shared.updatePlaybackState(track: snap.track, position: snap.position, isPlaying: snap.isPlaying)
+            ensurePollingInterval(isPlaying: snap.isPlaying, isBrowserActive: true)
+            return !snap.track.capabilities.contains(.requiresBrowserJS)
+        }
+        return false
+    }
+
     public func pollActivePlayer() {
         if isPolling {
             needsImmediateRepoll = true
@@ -1285,12 +1629,14 @@ public final class MusicIPCBridge: NSObject {
         let selection = self.sourceSelection
         let universalEnabled = self.universalNowPlayingEnabled
         let currentSourceID = LyricsCoreEngine.shared.activeSourceID
+        let stickyTab = self.activeBrowserTab
 
         Task { [weak self] in
             let outcome = await Self.performUniversalPoll(
                 selection: selection,
                 universalEnabled: universalEnabled,
-                stickySourceID: currentSourceID
+                stickySourceID: currentSourceID,
+                stickyTab: stickyTab
             )
             self?.finishPoll(outcome: outcome, startedAtSeq: seqAtStart)
         }
@@ -1305,28 +1651,26 @@ public final class MusicIPCBridge: NSObject {
     private static func performUniversalPoll(
         selection: MusicSourceSelection,
         universalEnabled: Bool,
-        stickySourceID: String
+        stickySourceID: String,
+        stickyTab: BrowserTabHandle?
     ) async -> PollOutcome {
         let registry = MusicSourceRegistry.shared
         let activeAudioBundles = AudioTapBridge.activeOutputAudioBundleIDs()
 
-        // Specific-source mode
         if case .specific(let targetBID) = selection {
             guard let desc = registry.canonicalDescriptor(forBundleID: targetBID) else {
-                // Unknown custom bundle ID — try MediaRemote
                 if let mr = await DirectMediaRemoteAdapter.shared.queryNowPlaying(),
                    mr.track.sourceID == targetBID || mr.track.audioBundleID == targetBID {
                     return PollOutcome(winner: mr, stoppedSourceID: targetBID, isNotRunning: false)
                 }
                 return PollOutcome(winner: nil, stoppedSourceID: targetBID, isNotRunning: true)
             }
-            let running = registry.runningApp(for: desc)
-            guard let app = running else {
+            guard let app = registry.runningApp(for: desc) else {
                 return PollOutcome(winner: nil, stoppedSourceID: desc.id, isNotRunning: true)
             }
             let isAudioActive = activeAudioBundles.contains(desc.id)
                 || (app.bundleIdentifier.map { activeAudioBundles.contains($0) } ?? false)
-            if let snap = await pollSinglePlayer(desc: desc, app: app, isAudioActive: isAudioActive) {
+            if let snap = await pollSinglePlayer(desc: desc, app: app, isAudioActive: isAudioActive, stickyTab: stickyTab) {
                 return PollOutcome(winner: snap, stoppedSourceID: desc.id, isNotRunning: false)
             }
             if let mr = await DirectMediaRemoteAdapter.shared.queryNowPlaying(), mr.track.sourceID == desc.id {
@@ -1335,7 +1679,7 @@ public final class MusicIPCBridge: NSObject {
             return PollOutcome(winner: nil, stoppedSourceID: desc.id, isNotRunning: false)
         }
 
-        // AUTO mode: Poll all running players across Layers 1, 2, and 3 cleanly
+        // AUTO mode: Poll all running players cleanly
         let runningList = registry.runningPlayers()
         var candidates: [PlayerSnapshot] = []
 
@@ -1346,24 +1690,21 @@ public final class MusicIPCBridge: NSObject {
             }
             let isAudioActive = activeAudioBundles.contains(desc.id)
                 || (app.bundleIdentifier.map { activeAudioBundles.contains($0) } ?? false)
-
             switch desc.driver {
             case .spotify, .appleMusic, .swinsian, .vox, .vlc, .pearYTM, .ytmDesktop, .cider:
-                if let snap = await pollSinglePlayer(desc: desc, app: app, isAudioActive: isAudioActive) {
+                if let snap = await pollSinglePlayer(desc: desc, app: app, isAudioActive: isAudioActive, stickyTab: stickyTab) {
                     candidates.append(snap)
                 }
-            case .windowAndAudio, .chromiumBrowser, .safariBrowser:
-                // Handled below only if universalEnabled
+            default:
                 break
             }
         }
 
-        // If a high-confidence Layer 1 player is actively playing, we already have the exact winner!
         if let playingNative = candidates.filter({ $0.isPlaying }).max(by: { $0.priority < $1.priority }) {
             return PollOutcome(winner: playingNative, stoppedSourceID: playingNative.track.sourceID, isNotRunning: false)
         }
 
-        // Layer 2: Direct In-Process MediaRemote (works on macOS 13–15.3 across all apps/browsers)
+        // Layer 2: Direct In-Process MediaRemote (macOS 13–15.3)
         if universalEnabled, let mrSnap = await DirectMediaRemoteAdapter.shared.queryNowPlaying() {
             candidates.append(mrSnap)
             if mrSnap.isPlaying {
@@ -1371,7 +1712,7 @@ public final class MusicIPCBridge: NSObject {
             }
         }
 
-        // Layer 3: Sanctioned Desktop Window-Title + Browser Tab/MediaSession (works on macOS 15.4–26!)
+        // Layer 3: Sanctioned Desktop Window-Title + Multi-Tab Browser Probe
         if universalEnabled {
             for (desc, app) in runningList {
                 let isAudioActive = activeAudioBundles.contains(desc.id)
@@ -1383,14 +1724,14 @@ public final class MusicIPCBridge: NSObject {
                         candidates.append(snap)
                     }
                 case .chromiumBrowser, .safariBrowser:
-                    // Prioritize scanning browsers that are actively outputting audio or sticky paused
-                    if isAudioActive || desc.id == stickySourceID {
-                        if let snap = await pollSinglePlayer(desc: desc, app: app, isAudioActive: isAudioActive) {
+                    // Scan running browsers if outputting audio, sticky, or frontmost (catches Safari even when XPC WebKit.GPU audio hides!)
+                    let isFrontmost = app.isActive
+                    if isAudioActive || desc.id == stickySourceID || isFrontmost {
+                        if let snap = await pollSinglePlayer(desc: desc, app: app, isAudioActive: isAudioActive, stickyTab: stickyTab) {
                             candidates.append(snap)
                         }
                     }
                 case .pearYTM, .ytmDesktop, .cider:
-                    // Window-title fallback if the user hasn't enabled the desktop app's local API server
                     if !candidates.contains(where: { $0.track.sourceID == desc.id }) {
                         if let snap = WindowTitlePlayerInspector.inspect(descriptor: desc, app: app, isAudioActive: isAudioActive) {
                             candidates.append(snap)
@@ -1418,14 +1759,14 @@ public final class MusicIPCBridge: NSObject {
             return PollOutcome(winner: pausedBest, stoppedSourceID: pausedBest.track.sourceID, isNotRunning: false)
         }
 
-        let anyKnownRunning = !runningList.isEmpty
-        return PollOutcome(winner: nil, stoppedSourceID: stickySourceID, isNotRunning: !anyKnownRunning)
+        return PollOutcome(winner: nil, stoppedSourceID: stickySourceID, isNotRunning: runningList.isEmpty)
     }
 
     private static func pollSinglePlayer(
         desc: PlayerDescriptor,
         app: NSRunningApplication,
-        isAudioActive: Bool
+        isAudioActive: Bool,
+        stickyTab: BrowserTabHandle?
     ) async -> PlayerSnapshot? {
         let runningBID = app.bundleIdentifier ?? desc.id
         switch desc.driver {
@@ -1456,7 +1797,12 @@ public final class MusicIPCBridge: NSObject {
             return WindowTitlePlayerInspector.inspect(descriptor: desc, app: app, isAudioActive: isAudioActive)
         case .chromiumBrowser, .safariBrowser:
             return await OSAScriptExecutor.shared.runBlockAsync {
-                OSAScriptExecutor.shared.pollBrowserLocked(descriptor: desc, runningBundleID: runningBID, isAudioActive: isAudioActive)
+                OSAScriptExecutor.shared.pollBrowserLocked(
+                    descriptor: desc,
+                    runningBundleID: runningBID,
+                    isAudioActive: isAudioActive,
+                    stickyTab: stickyTab
+                )
             }
         case .windowAndAudio:
             return WindowTitlePlayerInspector.inspect(descriptor: desc, app: app, isAudioActive: isAudioActive)
@@ -1472,33 +1818,20 @@ public final class MusicIPCBridge: NSObject {
             }
         }
 
-        // Discard stale poll result if a fresher DistributedNotification arrived while polling
+        // Discard stale poll result if a fresher local control action or DNC arrived while polling
         guard eventSequence == startedAtSeq else { return }
 
         let engine = LyricsCoreEngine.shared
         guard let winner = outcome.winner else {
+            activeBrowserTab = nil
             engine.handleStopped(sourceID: outcome.stoppedSourceID, threshold: 2, isNotRunning: outcome.isNotRunning)
-            ensurePollingInterval(isPlaying: false)
+            ensurePollingInterval(isPlaying: false, isBrowserActive: false)
             return
         }
 
-        // If Layer 3 approximate clock (window/tab title without JS MediaSession), keep smooth local elapsed counter
-        let resolvedPosition: Double
-        if winner.isApproximateClock {
-            if winner.track.id != lastObservedTrackIDForApproxClock {
-                lastObservedTrackIDForApproxClock = winner.track.id
-                approxTrackStartUptime = ProcessInfo.processInfo.systemUptime
-                resolvedPosition = 0.0
-            } else {
-                resolvedPosition = engine.currentTime()
-            }
-        } else {
-            lastObservedTrackIDForApproxClock = ""
-            resolvedPosition = winner.position
-        }
-
-        engine.updatePlaybackState(track: winner.track, position: resolvedPosition, isPlaying: winner.isPlaying)
-        ensurePollingInterval(isPlaying: winner.isPlaying)
+        activeBrowserTab = winner.browserTab
+        engine.updatePlaybackState(track: winner.track, position: winner.position, isPlaying: winner.isPlaying)
+        ensurePollingInterval(isPlaying: winner.isPlaying, isBrowserActive: winner.browserTab != nil)
     }
 
     // MARK: - Apple Music Native Artwork (Runs on Serial OSA Executor!)
@@ -1543,40 +1876,179 @@ public final class MusicIPCBridge: NSObject {
         return ("", nil)
     }
 
-    // MARK: - Unified Playback Controls (All Apps & Browsers)
+    // MARK: - Targeted Browser JS Actions
+
+    private static func browserSeekJS(targetSeconds: Double) -> String {
+        let t = String(format: "%.3f", max(0, targetSeconds))
+        return """
+        (function(){try{
+          var target=\(t);
+          var host=location.hostname.toLowerCase();
+          if(host.indexOf('youtube.com')!==-1){
+            var mp=document.getElementById('movie_player');
+            if(mp && typeof mp.seekTo==='function'){ mp.seekTo(target, true); return 'ok'; }
+          }
+          if(host.indexOf('music.apple.com')!==-1 && window.MusicKit){
+            var mk=window.MusicKit.getInstance();
+            if(mk && typeof mk.seekToTime==='function'){ mk.seekToTime(target); return 'ok'; }
+          }
+          function findMedia(root){
+            var list=[]; if(!root) return list;
+            var els=root.querySelectorAll('video,audio'); for(var i=0;i<els.length;i++) list.push(els[i]);
+            var all=root.querySelectorAll('*'); for(var j=0;j<all.length;j++){if(all[j].shadowRoot) list=list.concat(findMedia(all[j].shadowRoot));}
+            return list;
+          }
+          var media=findMedia(document);
+          var m=media.find(function(e){return !e.paused&&isFinite(e.duration)&&e.duration>0;})||media.find(function(e){return isFinite(e.duration)&&e.duration>0;});
+          if(m){ m.currentTime=Math.min(m.duration, Math.max(0, target)); return 'ok'; }
+          var bar=document.querySelector('[data-testid="progress-bar"],.playbackTimeline__progressWrapper,[data-test="progress-bar"],[data-testid="track_slider"]');
+          var durEl=document.querySelector('[data-testid="playback-duration"]');
+          var maxDur=0;
+          if(bar && bar.getAttribute('aria-valuemax')) maxDur=Number(bar.getAttribute('aria-valuemax'));
+          if(!maxDur && durEl){
+            var p=durEl.textContent.trim().split(':').map(Number);
+            if(p.length===2) maxDur=p[0]*60+p[1]; else if(p.length===3) maxDur=p[0]*3600+p[1]*60+p[2];
+          }
+          if(bar && maxDur>0){
+            var rect=bar.getBoundingClientRect();
+            var x=rect.left+rect.width*Math.min(1,Math.max(0,target/maxDur));
+            var y=rect.top+rect.height/2;
+            ['pointerdown','mousedown','mouseup','click'].forEach(function(ev){
+              bar.dispatchEvent(new MouseEvent(ev,{bubbles:true,cancelable:true,clientX:x,clientY:y}));
+            });
+            return 'ok';
+          }
+          return 'no';
+        }catch(e){return 'err';}})()
+        """
+    }
+
+    private static let browserPlayPauseJS: String = """
+    (function(){try{
+      var host=location.hostname.toLowerCase();
+      if(host.indexOf('music.youtube.com')!==-1){
+        var b=document.querySelector('#play-pause-button'); if(b){b.click(); return 'ok';}
+      }
+      if(host.indexOf('youtube.com')!==-1){
+        var mp=document.getElementById('movie_player');
+        if(mp && typeof mp.getPlayerState==='function'){
+          if(mp.getPlayerState()===1){mp.pauseVideo();} else {mp.playVideo();}
+          return 'ok';
+        }
+      }
+      if(host.indexOf('open.spotify.com')!==-1){
+        var sb=document.querySelector('[data-testid="control-button-playpause"]'); if(sb){sb.click(); return 'ok';}
+      }
+      if(host.indexOf('music.apple.com')!==-1 && window.MusicKit){
+        var mk=window.MusicKit.getInstance(); if(mk){ mk.isPlaying ? mk.pause() : mk.play(); return 'ok'; }
+      }
+      if(host.indexOf('soundcloud.com')!==-1){
+        var sc=document.querySelector('.playControl'); if(sc){sc.click(); return 'ok';}
+      }
+      var m=document.querySelector('video,audio');
+      if(m){ if(m.paused) m.play(); else m.pause(); return 'ok'; }
+      return 'no';
+    }catch(e){return 'err';}})()
+    """
+
+    private static let browserNextJS: String = """
+    (function(){try{
+      var host=location.hostname.toLowerCase();
+      if(host.indexOf('music.youtube.com')!==-1){var b=document.querySelector('.next-button'); if(b){b.click(); return 'ok';}}
+      if(host.indexOf('youtube.com')!==-1){var b=document.querySelector('.ytp-next-button'); if(b){b.click(); return 'ok';}}
+      if(host.indexOf('open.spotify.com')!==-1){var b=document.querySelector('[data-testid="control-button-skip-forward"]'); if(b){b.click(); return 'ok';}}
+      if(host.indexOf('music.apple.com')!==-1 && window.MusicKit){var mk=window.MusicKit.getInstance(); if(mk){mk.skipToNextItem(); return 'ok';}}
+      if(host.indexOf('soundcloud.com')!==-1){var b=document.querySelector('.skipControl__next'); if(b){b.click(); return 'ok';}}
+      var g=document.querySelector('[data-test="next"],[data-testid="next_track_button"]'); if(g){g.click(); return 'ok';}
+      return 'no';
+    }catch(e){return 'err';}})()
+    """
+
+    private static let browserPrevJS: String = """
+    (function(){try{
+      var host=location.hostname.toLowerCase();
+      if(host.indexOf('music.youtube.com')!==-1){var b=document.querySelector('.previous-button'); if(b){b.click(); return 'ok';}}
+      if(host.indexOf('youtube.com')!==-1){var b=document.querySelector('.ytp-prev-button'); if(b){b.click(); return 'ok';}}
+      if(host.indexOf('open.spotify.com')!==-1){var b=document.querySelector('[data-testid="control-button-skip-back"]'); if(b){b.click(); return 'ok';}}
+      if(host.indexOf('music.apple.com')!==-1 && window.MusicKit){var mk=window.MusicKit.getInstance(); if(mk){mk.skipToPreviousItem(); return 'ok';}}
+      if(host.indexOf('soundcloud.com')!==-1){var b=document.querySelector('.skipControl__previous'); if(b){b.click(); return 'ok';}}
+      var g=document.querySelector('[data-test="previous"],[data-testid="previous_track_button"]'); if(g){g.click(); return 'ok';}
+      return 'no';
+    }catch(e){return 'err';}})()
+    """
+
+    // MARK: - Unified Playback Controls (All Apps & Browsers + Anti-Hijack Guard)
+
+    private func isAnyNativeMusicAppRunning() -> Bool {
+        let nativeIDs = ["com.spotify.client", "com.apple.Music", "com.swinsian.Swinsian", "com.coppertino.Vox", "org.videolan.vlc"]
+        return nativeIDs.contains { bid in
+            NSRunningApplication.runningApplications(withBundleIdentifier: bid).contains { !$0.isTerminated }
+        }
+    }
 
     public func playPause() {
         let engine = LyricsCoreEngine.shared
         guard engine.currentTrack != nil else { return }
+        eventSequence &+= 1
         let srcID = engine.activeSourceID
         let desc = MusicSourceRegistry.shared.canonicalDescriptor(forBundleID: srcID)
 
         switch desc?.driver {
         case .spotify:
             runOSACommand("playpause", bundleID: "com.spotify.client")
+            engine.togglePlayStateLocal()
         case .appleMusic:
             runOSACommand("playpause", bundleID: "com.apple.Music")
+            engine.togglePlayStateLocal()
         case .swinsian:
             runOSACommand("playpause", bundleID: "com.swinsian.Swinsian")
+            engine.togglePlayStateLocal()
         case .vox:
             runOSACommand("playpause", bundleID: "com.coppertino.Vox")
+            engine.togglePlayStateLocal()
         case .vlc:
             runOSACommand("play", bundleID: "org.videolan.vlc")
+            engine.togglePlayStateLocal()
         case .pearYTM(let port):
             LocalHTTPPlayerClient.sendLocalControl(port: port, path: "/api/v1/toggle-play")
+            engine.togglePlayStateLocal()
+        case .ytmDesktop(let port):
+            LocalHTTPPlayerClient.sendLocalControl(port: port, path: "/api/v1/command", body: ["command": "playPause"])
+            engine.togglePlayStateLocal()
         case .cider(let port):
             LocalHTTPPlayerClient.sendLocalControl(port: port, path: "/api/v1/playback/playpause")
+            engine.togglePlayStateLocal()
+        case .safariBrowser, .chromiumBrowser:
+            if let tab = activeBrowserTab, !engine.activeCapabilities.contains(.requiresBrowserJS) {
+                engine.togglePlayStateLocal()
+                let js = Self.browserPlayPauseJS
+                Task {
+                    _ = await OSAScriptExecutor.shared.runBlockAsync {
+                        OSAScriptExecutor.shared.executeBrowserControlLocked(tab: tab, actionJS: js)
+                    }
+                }
+            } else if !isAnyNativeMusicAppRunning() {
+                if DirectMediaRemoteAdapter.shared.sendCommand(2) {
+                    engine.togglePlayStateLocal()
+                } else {
+                    postSystemMediaKey(16)
+                    engine.togglePlayStateLocal()
+                }
+            }
         default:
-            if !DirectMediaRemoteAdapter.shared.sendCommand(2) { // kMRTogglePlayPause = 2
-                postSystemMediaKey(16) // NX_KEYTYPE_PLAY
+            if DirectMediaRemoteAdapter.shared.sendCommand(2) {
+                engine.togglePlayStateLocal()
+            } else if !isAnyNativeMusicAppRunning() {
+                postSystemMediaKey(16)
+                engine.togglePlayStateLocal()
             }
         }
-        engine.togglePlayStateLocal()
     }
 
     public func nextTrack() {
         let engine = LyricsCoreEngine.shared
         guard engine.currentTrack != nil else { return }
+        eventSequence &+= 1
         let srcID = engine.activeSourceID
         let desc = MusicSourceRegistry.shared.canonicalDescriptor(forBundleID: srcID)
 
@@ -1593,14 +2065,29 @@ public final class MusicIPCBridge: NSObject {
             runOSACommand("next", bundleID: "org.videolan.vlc")
         case .pearYTM(let port):
             LocalHTTPPlayerClient.sendLocalControl(port: port, path: "/api/v1/next")
+        case .ytmDesktop(let port):
+            LocalHTTPPlayerClient.sendLocalControl(port: port, path: "/api/v1/command", body: ["command": "next"])
         case .cider(let port):
             LocalHTTPPlayerClient.sendLocalControl(port: port, path: "/api/v1/playback/next")
+        case .safariBrowser, .chromiumBrowser:
+            if let tab = activeBrowserTab, !engine.activeCapabilities.contains(.requiresBrowserJS) {
+                let js = Self.browserNextJS
+                Task {
+                    _ = await OSAScriptExecutor.shared.runBlockAsync {
+                        OSAScriptExecutor.shared.executeBrowserControlLocked(tab: tab, actionJS: js)
+                    }
+                }
+            } else if !isAnyNativeMusicAppRunning() {
+                if !DirectMediaRemoteAdapter.shared.sendCommand(4) {
+                    postSystemMediaKey(17)
+                }
+            }
         default:
-            if !DirectMediaRemoteAdapter.shared.sendCommand(4) { // kMRNextTrack = 4
-                postSystemMediaKey(17) // NX_KEYTYPE_NEXT
+            if !DirectMediaRemoteAdapter.shared.sendCommand(4) && !isAnyNativeMusicAppRunning() {
+                postSystemMediaKey(17)
             }
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
             self?.pollActivePlayer()
         }
     }
@@ -1608,22 +2095,16 @@ public final class MusicIPCBridge: NSObject {
     public func previousTrack() {
         let engine = LyricsCoreEngine.shared
         guard engine.currentTrack != nil else { return }
-        let srcID = engine.activeSourceID
-        let desc = MusicSourceRegistry.shared.canonicalDescriptor(forBundleID: srcID)
         let curTime = engine.currentTime()
 
-        let supportsExactSeek: Bool
-        switch desc?.driver {
-        case .spotify, .appleMusic, .swinsian, .vox, .vlc, .pearYTM, .cider:
-            supportsExactSeek = true
-        default:
-            supportsExactSeek = false
-        }
-
-        if supportsExactSeek && curTime > 3.0 {
+        if engine.activeCapabilities.contains(.canSeek) && curTime > 3.0 {
             seek(to: 0)
             return
         }
+
+        eventSequence &+= 1
+        let srcID = engine.activeSourceID
+        let desc = MusicSourceRegistry.shared.canonicalDescriptor(forBundleID: srcID)
 
         switch desc?.driver {
         case .spotify:
@@ -1638,44 +2119,82 @@ public final class MusicIPCBridge: NSObject {
             runOSACommand("previous", bundleID: "org.videolan.vlc")
         case .pearYTM(let port):
             LocalHTTPPlayerClient.sendLocalControl(port: port, path: "/api/v1/previous")
+        case .ytmDesktop(let port):
+            LocalHTTPPlayerClient.sendLocalControl(port: port, path: "/api/v1/command", body: ["command": "previous"])
         case .cider(let port):
             LocalHTTPPlayerClient.sendLocalControl(port: port, path: "/api/v1/playback/previous")
+        case .safariBrowser, .chromiumBrowser:
+            if let tab = activeBrowserTab, !engine.activeCapabilities.contains(.requiresBrowserJS) {
+                let js = Self.browserPrevJS
+                Task {
+                    _ = await OSAScriptExecutor.shared.runBlockAsync {
+                        OSAScriptExecutor.shared.executeBrowserControlLocked(tab: tab, actionJS: js)
+                    }
+                }
+            } else if !isAnyNativeMusicAppRunning() {
+                if !DirectMediaRemoteAdapter.shared.sendCommand(5) {
+                    postSystemMediaKey(18)
+                }
+            }
         default:
-            if !DirectMediaRemoteAdapter.shared.sendCommand(5) { // kMRPreviousTrack = 5
-                postSystemMediaKey(18) // NX_KEYTYPE_PREVIOUS
+            if !DirectMediaRemoteAdapter.shared.sendCommand(5) && !isAnyNativeMusicAppRunning() {
+                postSystemMediaKey(18)
             }
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
             self?.pollActivePlayer()
         }
     }
 
-    public func seek(to time: Double) {
-        guard time.isFinite else { return }
-        let target = max(0, time)
+    @discardableResult
+    public func seek(to time: Double) -> Bool {
+        guard time.isFinite else { return false }
         let engine = LyricsCoreEngine.shared
+        guard engine.activeCapabilities.contains(.canSeek) else { return false }
+
+        let maxDur = engine.effectiveDuration()
+        let target = maxDur > 0 ? min(maxDur, max(0, time)) : max(0, time)
+        let formatted = String(format: "%.3f", target)
+        eventSequence &+= 1
         engine.seekLocal(to: target)
 
         let srcID = engine.activeSourceID
         let desc = MusicSourceRegistry.shared.canonicalDescriptor(forBundleID: srcID)
         switch desc?.driver {
         case .spotify:
-            runOSACommand("set player position to \(target)", bundleID: "com.spotify.client")
+            runOSACommand("set player position to \(formatted)", bundleID: "com.spotify.client")
         case .appleMusic:
-            runOSACommand("set player position to \(target)", bundleID: "com.apple.Music")
+            runOSACommand("set player position to \(formatted)", bundleID: "com.apple.Music")
         case .swinsian:
-            runOSACommand("set player position to \(target)", bundleID: "com.swinsian.Swinsian")
+            runOSACommand("set player position to \(formatted)", bundleID: "com.swinsian.Swinsian")
         case .vox:
-            runOSACommand("set current time to \(target)", bundleID: "com.coppertino.Vox")
+            runOSACommand("set current time to \(formatted)", bundleID: "com.coppertino.Vox")
         case .vlc:
             runOSACommand("set current time to \(Int(target))", bundleID: "org.videolan.vlc")
         case .pearYTM(let port):
             LocalHTTPPlayerClient.sendLocalControl(port: port, path: "/api/v1/seek-to", body: ["seconds": target])
+        case .ytmDesktop(let port):
+            LocalHTTPPlayerClient.sendLocalControl(port: port, path: "/api/v1/command", body: ["command": "seekTo", "data": Int(target)])
         case .cider(let port):
             LocalHTTPPlayerClient.sendLocalControl(port: port, path: "/api/v1/playback/seek", body: ["position": target])
+        case .safariBrowser, .chromiumBrowser:
+            guard let tab = activeBrowserTab else { return false }
+            let js = Self.browserSeekJS(targetSeconds: target)
+            Task {
+                _ = await OSAScriptExecutor.shared.runBlockAsync {
+                    OSAScriptExecutor.shared.executeBrowserControlLocked(tab: tab, actionJS: js)
+                }
+            }
         default:
-            break
+            return false
         }
+        return true
+    }
+
+    public func seekBy(delta: Double) -> Bool {
+        let engine = LyricsCoreEngine.shared
+        guard engine.activeCapabilities.contains(.canSeek) else { return false }
+        return seek(to: engine.currentTime() + delta)
     }
 
     public func activateMusicApp() {
@@ -1698,7 +2217,6 @@ public final class MusicIPCBridge: NSObject {
     }
 
     private func postSystemMediaKey(_ keyCode: Int) {
-        // Synthesize standard macOS AUX media key down/up event (NX_SUBTYPE_AUX_CONTROL_BUTTONS = 8)
         func send(keyDown: Bool) {
             let flags = NSEvent.ModifierFlags(rawValue: keyDown ? 0xA00 : 0xB00)
             let data1 = (keyCode << 16) | ((keyDown ? 0xA : 0xB) << 8)

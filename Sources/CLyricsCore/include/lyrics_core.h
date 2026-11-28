@@ -129,10 +129,13 @@ bool lyrics_core_lyrics_fetch(
     const char *track,
     const char *artist,
     const char *album,
+    double duration,
+    bool is_strict_music_source,
     uintptr_t ctx,
     LyricsReadyCallback callback
 );
 bool lyrics_core_lyrics_is_loading(const LyricsCoreHandle *handle);
+int32_t lyrics_core_lyrics_get_status(const LyricsCoreHandle *handle);
 char *lyrics_core_lyrics_get_json(const LyricsCoreHandle *handle);
 
 // Playback & Menu Bar State Machine
@@ -147,6 +150,9 @@ CFfiPlaybackDelta lyrics_core_playback_update(
     double position,
     bool is_playing,
     const char *source_id,
+    double playback_rate,
+    uint32_t capabilities,
+    int32_t clock_mode,
     double now_mono,
     double now_unix
 );
@@ -157,7 +163,10 @@ bool lyrics_core_playback_mark_stopped(
     bool is_not_running
 );
 double lyrics_core_playback_current_time(LyricsCoreHandle *handle, double now_mono);
+double lyrics_core_playback_lyrics_time(LyricsCoreHandle *handle, double now_mono);
 void lyrics_core_playback_seek_local(LyricsCoreHandle *handle, double target_time, double now_mono);
+void lyrics_core_playback_reanchor_local(LyricsCoreHandle *handle, double target_time, double now_mono);
+void lyrics_core_playback_set_lyrics_offset(LyricsCoreHandle *handle, double offset_secs);
 void lyrics_core_playback_set_playing_local(LyricsCoreHandle *handle, bool is_playing, double now_mono);
 int32_t lyrics_core_playback_hud_active_index(
     LyricsCoreHandle *handle,

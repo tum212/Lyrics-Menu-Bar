@@ -298,12 +298,43 @@ private enum AudioProcessInspector {
         return matched
     }
 
+    /// Returns the BSD process name (`pbi_name`/`pbi_comm`) via `PROC_PIDTBSDINFO` — works on same-UID XPC helpers (e.g. Safari WebKit.GPU) even when `proc_pidpath` fails with EPERM.
+    static func processName(of pid: pid_t) -> String {
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.stride)
+        let result = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size)
+        guard result == size else { return "" }
+        let name = withUnsafeBytes(of: info.pbi_name) { raw -> String in
+            let bytes = raw.prefix { $0 != 0 }
+            return String(decoding: bytes, as: UTF8.self)
+        }
+        if !name.isEmpty { return name }
+        return withUnsafeBytes(of: info.pbi_comm) { raw -> String in
+            let bytes = raw.prefix { $0 != 0 }
+            return String(decoding: bytes, as: UTF8.self)
+        }
+    }
+
     /// Returns the executable path of `pid` using BSD `proc_pidpath` (zero shell spawns).
     static func executablePath(of pid: pid_t) -> String {
         var buf = [UInt8](repeating: 0, count: Int(MAXPATHLEN) * 4)
         let len = proc_pidpath(pid, &buf, UInt32(buf.count))
         guard len > 0 else { return "" }
         return String(decoding: buf.prefix(Int(len)), as: UTF8.self)
+    }
+
+    @available(macOS 14.2, *)
+    static func isRunningAnyAudio(processObject objID: AudioObjectID) -> Bool {
+        if isRunningOutput(processObject: objID) { return true }
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioProcessPropertyIsRunning,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var running: UInt32 = 0
+        var size = UInt32(MemoryLayout<UInt32>.size)
+        guard AudioObjectGetPropertyData(objID, &addr, 0, nil, &size, &running) == noErr else { return false }
+        return running != 0
     }
 
     /// Returns canonical bundle IDs of all apps/browsers currently outputting audio via CoreAudio (no tap permission needed).
@@ -324,7 +355,7 @@ private enum AudioProcessInspector {
         }
 
         for objID in allObjects {
-            guard isRunningOutput(processObject: objID) else { continue }
+            guard isRunningAnyAudio(processObject: objID) else { continue }
             var objBID = bundleID(forProcessObject: objID) ?? ""
             let p = pid(forProcessObject: objID)
 
@@ -332,6 +363,8 @@ private enum AudioProcessInspector {
                 objBID = NSRunningApplication(processIdentifier: p)?.bundleIdentifier ?? ""
             }
             if !objBID.isEmpty, let desc = registry.canonicalDescriptor(forBundleID: objBID) {
+                // Only attribute WebKit helpers to Safari if Safari is actually running
+                if desc.id == "com.apple.Safari" && !isSafariRunning { continue }
                 active.insert(desc.id)
                 continue
             }
@@ -340,9 +373,11 @@ private enum AudioProcessInspector {
                     active.insert(direct)
                     continue
                 }
-                // Check XPC/WebKit helper executable path (Safari WebKit.GPU/WebContent has parent PID 1)
+                // Check XPC/WebKit helper BSD name + executable path (Safari WebKit.GPU/WebContent has ppid == 1)
+                let pName = processName(of: p)
                 let exePath = executablePath(of: p)
-                if isSafariRunning && (exePath.contains("WebKit.GPU") || exePath.contains("WebKit.WebContent") || exePath.contains("Safari")) {
+                let combined = pName + " " + exePath
+                if isSafariRunning && (combined.contains("WebKit.GPU") || combined.contains("WebKit.WebContent") || combined.contains("Safari")) {
                     active.insert("com.apple.Safari")
                     continue
                 }

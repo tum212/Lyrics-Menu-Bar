@@ -130,10 +130,15 @@ final class HUDLyricsView: NSView {
     // Hover & Tracking
     private var isViewportHovered: Bool = false
     private var hoveredRowIndex: Int = -1
+    private var contextMenuRowIndex: Int = -1
     private var trackingAreaRef: NSTrackingArea?
     private var backingScale: CGFloat = 2.0
 
+    var isOverlayBlocking: (() -> Bool)?
     var onSeek: ((Int, LyricLineModel) -> Void)?
+    var onNonSeekableLineClick: ((Int, LyricLineModel, Bool) -> Void)? // (idx, line, isOptionPressed)
+    var onSyncToLine: ((LyricLineModel) -> Void)?
+    var onCopiedText: ((String) -> Void)?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -165,15 +170,14 @@ final class HUDLyricsView: NSView {
             NSColor.white.cgColor,
             NSColor.clear.cgColor
         ]
-        // Unflipped: bottom 0..0.15 fade, top 0.92..1.0 fade
         edgeMaskLayer.locations = [0.0, 0.15, 0.92, 1.0]
         edgeMaskLayer.startPoint = CGPoint(x: 0.5, y: 0.0)
         edgeMaskLayer.endPoint = CGPoint(x: 0.5, y: 1.0)
         clipLayer.mask = edgeMaskLayer
         layer?.addSublayer(clipLayer)
 
-        emptyLabelLayer.font = NSFont.systemFont(ofSize: 18, weight: .medium)
-        emptyLabelLayer.fontSize = 18
+        emptyLabelLayer.font = NSFont.systemFont(ofSize: 16, weight: .medium)
+        emptyLabelLayer.fontSize = 16
         emptyLabelLayer.alignmentMode = .center
         emptyLabelLayer.foregroundColor = NSColor.white.withAlphaComponent(0.65).cgColor
         emptyLabelLayer.contentsScale = backingScale
@@ -232,7 +236,6 @@ final class HUDLyricsView: NSView {
         renderNow()
     }
 
-    /// Releases cached lyric textures when the HUD panel closes to keep idle VRAM at 0.
     func purgeImageCache() {
         imageCache.removeAll(keepingCapacity: false)
         for s in rowSlots {
@@ -302,13 +305,42 @@ final class HUDLyricsView: NSView {
         }
     }
 
+    func scrollByStep(_ deltaY: CGFloat) {
+        guard !rows.isEmpty else { return }
+        manualScrollUntil = CACurrentMediaTime() + 3.5
+        let maxScroll = max(0.0, totalContentHeight - bounds.height)
+        targetScrollY = min(maxScroll, max(0.0, targetScrollY + deltaY))
+        scrollY = targetScrollY
+        scrollVelocity = 0
+        renderNow()
+    }
+
+    @discardableResult
+    func copyHoveredOrActiveLine() -> String? {
+        let lines = LyricsCoreEngine.shared.lyrics
+        guard !lines.isEmpty else { return nil }
+        let idx: Int
+        if hoveredRowIndex >= 0 && hoveredRowIndex < lines.count {
+            idx = hoveredRowIndex
+        } else if activeRowIndex >= 0 && activeRowIndex < lines.count {
+            idx = activeRowIndex
+        } else {
+            return nil
+        }
+        let text = lines[idx].text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        return text
+    }
+
     func renderNow(force: Bool = false) {
         if !force && window != nil && window?.isVisible == false {
             return
         }
         let eng = LyricsCoreEngine.shared
         renderFrame(
-            currentTime: eng.currentTime(),
+            currentTime: eng.lyricsTime(),
             deltaTime: 0.016,
             isPlaying: eng.isPlaying,
             force: force
@@ -326,7 +358,6 @@ final class HUDLyricsView: NSView {
         return base
     }
 
-    /// Wraps a long unspaced string (e.g. Thai or CJK) into grapheme-cluster-safe chunks fitting within `maxWidth`.
     private static func wrapLongToken(_ token: String, maxWidth: CGFloat, attrs: [NSAttributedString.Key: Any]) -> [String] {
         guard token.size(withAttributes: attrs).width > maxWidth else { return [token] }
         var pieces: [String] = []
@@ -385,7 +416,6 @@ final class HUDLyricsView: NSView {
 
             var subLines: [SubLineLayout] = []
             if !line.words.isEmpty && !isUnsynced {
-                // Determine whether original line text separated words with spaces (preserve Thai/CJK unspaced scripts!)
                 let lineHasSpaces = line.text.contains(" ")
                 var expandedWords: [(word: LyricWordModel, precededBySpace: Bool)] = []
                 expandedWords.reserveCapacity(line.words.count)
@@ -398,7 +428,6 @@ final class HUDLyricsView: NSView {
                         needsSpace = gap.contains(where: { $0.isWhitespace })
                         scanStart = found.upperBound
                     }
-                    // Break ultra-long unspaced Thai/CJK word tokens cleanly so they never clip horizontally
                     let subTokens = Self.wrapLongToken(word.text, maxWidth: effectiveW, attrs: attrs)
                     if subTokens.count == 1 {
                         expandedWords.append((word, needsSpace))
@@ -531,12 +560,17 @@ final class HUDLyricsView: NSView {
             CATransaction.setDisableActions(true)
             clipLayer.isHidden = true
             emptyLabelLayer.isHidden = false
-            if engine.isLyricsLoading {
+            switch engine.lyricsStatus {
+            case .loading:
                 emptyLabelLayer.string = "Loading lyrics..."
-            } else if engine.currentTrack != nil {
+            case .instrumental:
+                emptyLabelLayer.string = "♪ Instrumental"
+            case .notFound:
+                emptyLabelLayer.string = engine.currentTrack != nil ? "No lyrics found" : ""
+            case .skippedNonMusic:
                 emptyLabelLayer.string = "♪"
-            } else {
-                emptyLabelLayer.string = ""
+            default:
+                emptyLabelLayer.string = engine.currentTrack != nil ? "♪" : ""
             }
             for s in rowSlots { s.container.isHidden = true }
             CATransaction.commit()
@@ -562,7 +596,6 @@ final class HUDLyricsView: NSView {
             targetScrollY = min(maxScroll, max(0.0, targetScrollY))
         }
 
-        // Critically damped spring scroll (~0.65s Apple Music curve)
         let dt = min(0.05, max(0.001, deltaTime))
         let stiffness: CGFloat = 95.0
         let damping: CGFloat = 19.5
@@ -589,7 +622,6 @@ final class HUDLyricsView: NSView {
             }
         }
 
-        // Rasterize any missing textures for visible rows before Transaction commit
         for rIdx in visibleIndices {
             let row = rows[rIdx]
             let font = Self.makeFont(isBgVocal: row.isBgVocal)
@@ -742,9 +774,10 @@ final class HUDLyricsView: NSView {
         CATransaction.commit()
     }
 
-    // MARK: - Pointer & Scroll Events
+    // MARK: - Pointer, Scroll & Right-Click Context Menu
 
     override func scrollWheel(with event: NSEvent) {
+        if isOverlayBlocking?() == true { return }
         guard !rows.isEmpty else { return }
         manualScrollUntil = CACurrentMediaTime() + 3.5
         let dy = event.hasPreciseScrollingDeltas ? event.scrollingDeltaY : event.scrollingDeltaY * 14.0
@@ -756,11 +789,13 @@ final class HUDLyricsView: NSView {
     }
 
     override func mouseEntered(with event: NSEvent) {
+        if isOverlayBlocking?() == true { return }
         isViewportHovered = true
         updateHoveredRow(with: event)
     }
 
     override func mouseMoved(with event: NSEvent) {
+        if isOverlayBlocking?() == true { return }
         isViewportHovered = true
         updateHoveredRow(with: event)
     }
@@ -789,7 +824,8 @@ final class HUDLyricsView: NSView {
     private func updateHoveredRow(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
         let idx = rowIndex(at: pt)
-        if idx >= 0 {
+        let canClickRow = (idx >= 0 && !isUnsynced)
+        if canClickRow {
             NSCursor.pointingHand.set()
         } else {
             NSCursor.arrow.set()
@@ -801,17 +837,118 @@ final class HUDLyricsView: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
+        if isOverlayBlocking?() == true { return }
         let pt = convert(event.locationInWindow, from: nil)
         let idx = rowIndex(at: pt)
         let lines = LyricsCoreEngine.shared.lyrics
         guard idx >= 0 && idx < lines.count else { return }
+        guard !isUnsynced else { return }
+
+        let eng = LyricsCoreEngine.shared
+        let optionHeld = event.modifierFlags.contains(.option)
+        if eng.activeCapabilities.contains(.canSeek) && !optionHeld {
+            manualScrollUntil = 0
+            onSeek?(idx, lines[idx])
+            snapScrollToActive()
+            renderNow()
+        } else {
+            onNonSeekableLineClick?(idx, lines[idx], optionHeld)
+        }
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        if isOverlayBlocking?() == true { return nil }
+        let pt = convert(event.locationInWindow, from: nil)
+        let idx = rowIndex(at: pt)
+        let lines = LyricsCoreEngine.shared.lyrics
+        guard idx >= 0 && idx < lines.count else { return nil }
+        contextMenuRowIndex = idx
+
+        let line = lines[idx]
+        let eng = LyricsCoreEngine.shared
+        let m = NSMenu()
+        m.autoenablesItems = false
+
+        let copyLine = NSMenuItem(title: "Copy Lyric Line", action: #selector(ctxCopyLine), keyEquivalent: "")
+        copyLine.target = self
+        m.addItem(copyLine)
+
+        let copyAll = NSMenuItem(title: "Copy Full Lyrics", action: #selector(ctxCopyFull), keyEquivalent: "")
+        copyAll.target = self
+        m.addItem(copyAll)
+
+        if !isUnsynced {
+            m.addItem(.separator())
+            if eng.activeCapabilities.contains(.canSeek) {
+                let ts = Self.formatTimestamp(max(0, line.time - eng.lyricsOffset))
+                let seekItem = NSMenuItem(title: "Seek to Line (\(ts))", action: #selector(ctxSeekToLine), keyEquivalent: "")
+                seekItem.target = self
+                m.addItem(seekItem)
+            }
+            let syncItem = NSMenuItem(title: "Sync Lyrics to This Line", action: #selector(ctxSyncToLine), keyEquivalent: "")
+            syncItem.target = self
+            m.addItem(syncItem)
+
+            if abs(eng.lyricsOffset) >= 0.05 {
+                let sign = eng.lyricsOffset > 0 ? "+" : ""
+                let resetItem = NSMenuItem(
+                    title: String(format: "Reset Sync Offset (%@%.1fs)", sign, eng.lyricsOffset),
+                    action: #selector(ctxResetOffset),
+                    keyEquivalent: ""
+                )
+                resetItem.target = self
+                m.addItem(resetItem)
+            }
+        }
+        return m
+    }
+
+    @objc private func ctxCopyLine() {
+        let lines = LyricsCoreEngine.shared.lyrics
+        guard contextMenuRowIndex >= 0 && contextMenuRowIndex < lines.count else { return }
+        let text = lines[contextMenuRowIndex].text
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        onCopiedText?("✓ Copied lyric")
+    }
+
+    @objc private func ctxCopyFull() {
+        let full = LyricsCoreEngine.shared.lyrics.map(\.text).joined(separator: "\n")
+        guard !full.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(full, forType: .string)
+        onCopiedText?("✓ Copied full lyrics")
+    }
+
+    @objc private func ctxSeekToLine() {
+        let lines = LyricsCoreEngine.shared.lyrics
+        guard contextMenuRowIndex >= 0 && contextMenuRowIndex < lines.count else { return }
         manualScrollUntil = 0
-        onSeek?(idx, lines[idx])
+        onSeek?(contextMenuRowIndex, lines[contextMenuRowIndex])
         snapScrollToActive()
         renderNow()
     }
 
-    // MARK: - Direct CGContext Line Rasterizer (1 CGImage per wrapped row)
+    @objc private func ctxSyncToLine() {
+        let lines = LyricsCoreEngine.shared.lyrics
+        guard contextMenuRowIndex >= 0 && contextMenuRowIndex < lines.count else { return }
+        manualScrollUntil = 0
+        onSyncToLine?(lines[contextMenuRowIndex])
+        snapScrollToActive()
+        renderNow()
+    }
+
+    @objc private func ctxResetOffset() {
+        LyricsCoreEngine.shared.setLyricsOffset(0.0)
+        onCopiedText?("Sync offset reset")
+    }
+
+    private static func formatTimestamp(_ sec: Double) -> String {
+        let s = max(0, Int(sec.rounded()))
+        return String(format: "%d:%02d", s / 60, s % 60)
+    }
+
+    // MARK: - Direct CGContext Line Rasterizer
 
     private func rasterizeHUDLine(_ text: String, width: CGFloat, height: CGFloat, font: NSFont, scale: CGFloat) -> CGImage? {
         let safeW = ceil(width) + 4.0

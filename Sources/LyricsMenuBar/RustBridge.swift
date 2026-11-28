@@ -3,6 +3,93 @@ import CLyricsCore
 import Foundation
 import ImageIO
 
+// MARK: - Capability Contract, Clock Mode & Lyrics Status
+
+public struct PlayerCapabilities: OptionSet, Equatable, Sendable {
+    public let rawValue: UInt32
+    public init(rawValue: UInt32) { self.rawValue = rawValue }
+
+    public static let exactClock         = PlayerCapabilities(rawValue: 1 << 0)
+    public static let canSeek            = PlayerCapabilities(rawValue: 1 << 1)
+    public static let canControlPlayback = PlayerCapabilities(rawValue: 1 << 2)
+    public static let hasPlaybackRate    = PlayerCapabilities(rawValue: 1 << 3)
+    public static let requiresBrowserJS  = PlayerCapabilities(rawValue: 1 << 4)
+    public static let canLocalReanchor   = PlayerCapabilities(rawValue: 1 << 5)
+    public static let isAdPlaying        = PlayerCapabilities(rawValue: 1 << 6)
+
+    public static let fullNative: PlayerCapabilities = [.exactClock, .canSeek, .canControlPlayback]
+    public static let fullBrowserJS: PlayerCapabilities = [.exactClock, .canSeek, .canControlPlayback, .hasPlaybackRate]
+    public static let approxBrowserNoJS: PlayerCapabilities = [.requiresBrowserJS, .canLocalReanchor]
+    public static let approxWindowOnly: PlayerCapabilities = [.canLocalReanchor]
+}
+
+public enum ClockMode: Int32, Equatable, Sendable {
+    case exact = 0
+    case approximate = 1
+}
+
+public enum LyricsStatusModel: Int32, Equatable, Sendable {
+    case idle = 0
+    case loading = 1
+    case synced = 2
+    case unsynced = 3
+    case instrumental = 4
+    case notFound = 5
+    case skippedNonMusic = 6
+}
+
+// MARK: - Per-Track Lyrics Offset Calibration Store (Bounded LRU in UserDefaults)
+
+@MainActor
+public final class TrackCalibrationStore {
+    public static let shared = TrackCalibrationStore()
+    private static let storageKey = "track_calibrations_v1"
+    private static let maxEntries = 500
+
+    private struct Entry: Codable {
+        var lyricsOffset: Double
+        var updatedAt: TimeInterval
+    }
+
+    private var entries: [String: Entry] = [:]
+
+    private init() {
+        if let data = UserDefaults.standard.data(forKey: Self.storageKey),
+           let decoded = try? JSONDecoder().decode([String: Entry].self, from: data) {
+            self.entries = decoded
+        }
+    }
+
+    public static func calibrationKey(for track: TrackModel) -> String {
+        if track.id.hasPrefix("yt:") {
+            return track.id
+        }
+        let n = track.name.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        let a = track.artist.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        return "\(track.sourceID)|\(n)|\(a)"
+    }
+
+    public func offset(for track: TrackModel) -> Double {
+        entries[Self.calibrationKey(for: track)]?.lyricsOffset ?? 0.0
+    }
+
+    public func setOffset(_ offset: Double, for track: TrackModel) {
+        let key = Self.calibrationKey(for: track)
+        if abs(offset) < 0.02 {
+            entries.removeValue(forKey: key)
+        } else {
+            entries[key] = Entry(lyricsOffset: offset, updatedAt: Date().timeIntervalSince1970)
+            if entries.count > Self.maxEntries {
+                let oldest = entries.sorted { $0.value.updatedAt < $1.value.updatedAt }.prefix(entries.count - Self.maxEntries)
+                for (k, _) in oldest { entries.removeValue(forKey: k) }
+            }
+        }
+        if let data = try? JSONEncoder().encode(entries) {
+            UserDefaults.standard.set(data, forKey: Self.storageKey)
+        }
+    }
+}
+
 // MARK: - Domain Models
 
 public struct TrackModel: Equatable, Sendable {
@@ -13,12 +100,18 @@ public struct TrackModel: Equatable, Sendable {
     public var artworkURL: String?
     public var artworkData: Data?
     public var duration: Double
-    /// Canonical player bundle ID (e.g. "com.spotify.client", "com.apple.Music", "com.tidal.desktop", "com.brave.Browser")
+    /// Canonical player bundle ID (e.g. "com.spotify.client", "com.apple.Music", "com.apple.Safari")
     public var sourceID: String
-    /// Human-readable source label (e.g. "Spotify", "YouTube Music", "TIDAL", "Brave Browser")
+    /// Human-readable source label (e.g. "Spotify", "YouTube (Safari)", "TIDAL")
     public var sourceDisplayName: String
-    /// Process bundle ID to tap for CoreAudio waveform/haptics (may equal sourceID or browser bundle ID)
+    /// Process bundle ID to tap for CoreAudio waveform/haptics
     public var audioBundleID: String
+    /// Runtime playback/seek capabilities for truthful UI & controls
+    public var capabilities: PlayerCapabilities
+    public var clockMode: ClockMode
+    public var playbackRate: Double
+    /// False for general YouTube watch pages where spoken-word non-music filtering should apply
+    public var isStrictMusicSource: Bool
 
     public init(
         id: String,
@@ -30,7 +123,11 @@ public struct TrackModel: Equatable, Sendable {
         duration: Double = 0,
         sourceID: String,
         sourceDisplayName: String? = nil,
-        audioBundleID: String? = nil
+        audioBundleID: String? = nil,
+        capabilities: PlayerCapabilities = .fullNative,
+        clockMode: ClockMode = .exact,
+        playbackRate: Double = 1.0,
+        isStrictMusicSource: Bool = true
     ) {
         self.id = id
         self.name = name
@@ -42,6 +139,10 @@ public struct TrackModel: Equatable, Sendable {
         self.sourceID = sourceID
         self.sourceDisplayName = sourceDisplayName ?? MusicSourceRegistry.shared.displayName(forBundleID: sourceID)
         self.audioBundleID = audioBundleID ?? sourceID
+        self.capabilities = capabilities
+        self.clockMode = clockMode
+        self.playbackRate = playbackRate
+        self.isStrictMusicSource = isStrictMusicSource
     }
 }
 
@@ -176,6 +277,7 @@ public final class ArtworkCache {
     }
 
     public static func cacheKey(for track: TrackModel) -> String {
+        if track.id.hasPrefix("yt:") { return track.id }
         let nameKey = track.name.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
         let artistKey = track.artist.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
         return "\(track.sourceID)|\(nameKey)|\(artistKey)"
@@ -323,8 +425,12 @@ public final class LyricsCoreEngine {
     public private(set) var activeSourceID: String = "com.spotify.client"
     public private(set) var activeSourceDisplayName: String = "Spotify"
     public private(set) var activeAudioBundleID: String = "com.spotify.client"
+    public private(set) var activeCapabilities: PlayerCapabilities = .fullNative
+    public private(set) var activeClockMode: ClockMode = .exact
     public private(set) var lyrics: [LyricLineModel] = []
     public private(set) var isLyricsLoading: Bool = false
+    public private(set) var lyricsStatus: LyricsStatusModel = .idle
+    public private(set) var lyricsOffset: Double = 0.0
 
     public private(set) var artworkImage: NSImage?
     public private(set) var artworkRevision: Int = 0
@@ -338,7 +444,7 @@ public final class LyricsCoreEngine {
     }
 
     public var currentVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.0.0"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.1.0"
     }
     public var currentBuild: Int {
         Int(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "0") ?? 0
@@ -350,6 +456,8 @@ public final class LyricsCoreEngine {
     public static let artworkDidChangeNotification = Notification.Name("RustCoreArtworkDidChange")
     public static let playStateDidChangeNotification = Notification.Name("RustCorePlayStateDidChange")
     public static let playbackDidSeekNotification = Notification.Name("RustCorePlaybackDidSeek")
+    public static let capabilitiesDidChangeNotification = Notification.Name("RustCoreCapabilitiesDidChange")
+    public static let lyricsOffsetDidChangeNotification = Notification.Name("RustCoreLyricsOffsetDidChange")
     public static let updateStateDidChangeNotification = Notification.Name("RustCoreUpdateStateDidChange")
 
     private var artworkGeneration: Int = 0
@@ -396,14 +504,64 @@ public final class LyricsCoreEngine {
         }
     }
 
+    /// True player playback time (for timeline scrubber, timestamps, and previousTrack >3s rule).
     public func currentTime() -> Double {
         lyrics_core_playback_current_time(coreHandle, ProcessInfo.processInfo.systemUptime)
+    }
+
+    /// Offset-adjusted timeline used for highlighting lyrics (for YouTube MV intro/outro calibration).
+    public func lyricsTime() -> Double {
+        lyrics_core_playback_lyrics_time(coreHandle, ProcessInfo.processInfo.systemUptime)
+    }
+
+    /// Returns real track duration if known, or synthesizes a clean fallback from the last synced lyric line.
+    public func effectiveDuration() -> Double {
+        if let d = currentTrack?.duration, d.isFinite, d > 1.0 {
+            return d
+        }
+        if let last = lyrics.last {
+            let candidate = max(last.endTime, last.time)
+            if candidate > 1.0 { return candidate + 5.0 }
+        }
+        return 0.0
     }
 
     public func seekLocal(to time: Double) {
         let safeTime = time.isFinite ? max(0, time) : 0
         lyrics_core_playback_seek_local(coreHandle, safeTime, ProcessInfo.processInfo.systemUptime)
         NotificationCenter.default.post(name: Self.playbackDidSeekNotification, object: self)
+    }
+
+    public func reanchorLocal(to time: Double) {
+        let safeTime = time.isFinite ? max(0, time) : 0
+        lyrics_core_playback_reanchor_local(coreHandle, safeTime, ProcessInfo.processInfo.systemUptime)
+        NotificationCenter.default.post(name: Self.playbackDidSeekNotification, object: self)
+    }
+
+    public func setLyricsOffset(_ offsetSecs: Double) {
+        let clamped = offsetSecs.isFinite ? max(-120.0, min(120.0, (offsetSecs * 10.0).rounded() / 10.0)) : 0.0
+        self.lyricsOffset = clamped
+        lyrics_core_playback_set_lyrics_offset(coreHandle, clamped)
+        if let track = currentTrack {
+            TrackCalibrationStore.shared.setOffset(clamped, for: track)
+        }
+        NotificationCenter.default.post(name: Self.lyricsOffsetDidChangeNotification, object: self)
+        NotificationCenter.default.post(name: Self.playbackDidSeekNotification, object: self)
+    }
+
+    public func adjustLyricsOffset(by deltaSecs: Double) {
+        setLyricsOffset(lyricsOffset + deltaSecs)
+    }
+
+    /// 1-click "Sync Lyrics to This Line": calibrates MV intro offset on exact clocks or re-anchors approximate clocks!
+    public func syncLyricsToLine(_ line: LyricLineModel) {
+        guard line.time > 0 || line.endTime > 0 else { return }
+        if activeClockMode == .approximate {
+            reanchorLocal(to: line.time)
+        } else {
+            let playerNow = currentTime()
+            setLyricsOffset(line.time - playerNow)
+        }
     }
 
     public func togglePlayStateLocal() {
@@ -418,6 +576,7 @@ public final class LyricsCoreEngine {
 
         let safePos = position.isFinite ? max(0, position) : 0
         let safeDur = track.duration.isFinite ? max(0, track.duration) : 0
+        let safeRate = (track.playbackRate.isFinite && track.playbackRate > 0) ? track.playbackRate : 1.0
         let nowMono = ProcessInfo.processInfo.systemUptime
         let nowUnix = Date().timeIntervalSince1970
 
@@ -438,6 +597,9 @@ public final class LyricsCoreEngine {
                                     safePos,
                                     isPlaying,
                                     srcPtr,
+                                    safeRate,
+                                    track.capabilities.rawValue,
+                                    track.clockMode.rawValue,
                                     nowMono,
                                     nowUnix
                                 )
@@ -465,6 +627,10 @@ public final class LyricsCoreEngine {
             self.activeSourceDisplayName = track.sourceDisplayName
         }
 
+        let capsChanged = (track.capabilities != activeCapabilities || track.clockMode != activeClockMode)
+        self.activeCapabilities = track.capabilities
+        self.activeClockMode = track.clockMode
+
         var updatedTrack = track
         updatedTrack.duration = safeDur
         let hasNewEmbeddedArtwork = (updatedTrack.artworkData != nil && self.currentTrack?.artworkData == nil)
@@ -475,6 +641,9 @@ public final class LyricsCoreEngine {
             if updatedTrack.artworkURL == nil {
                 updatedTrack.artworkURL = self.currentTrack?.artworkURL
             }
+            if updatedTrack.duration <= 0, let prevDur = self.currentTrack?.duration, prevDur > 0 {
+                updatedTrack.duration = prevDur
+            }
         }
         self.currentTrack = updatedTrack
 
@@ -484,6 +653,11 @@ public final class LyricsCoreEngine {
         }
 
         if delta.track_changed {
+            // Restore saved per-track lyrics sync offset immediately
+            let savedOffset = TrackCalibrationStore.shared.offset(for: updatedTrack)
+            self.lyricsOffset = savedOffset
+            lyrics_core_playback_set_lyrics_offset(coreHandle, savedOffset)
+
             self.inFlightArtworkKey = nil
             if let cached = ArtworkCache.shared.findImage(for: updatedTrack) {
                 ArtworkCache.shared.storeImage(cached, for: updatedTrack)
@@ -497,9 +671,14 @@ public final class LyricsCoreEngine {
                 self.loadArtwork(for: updatedTrack, force: true)
             }
             self.fetchLyrics(for: updatedTrack)
+            NotificationCenter.default.post(name: Self.lyricsOffsetDidChangeNotification, object: self)
             NotificationCenter.default.post(name: Self.trackDidChangeNotification, object: self)
         } else if (delta.artwork_url_changed || hasNewEmbeddedArtwork) && self.artworkImage == nil {
             self.loadArtwork(for: updatedTrack, force: true)
+        }
+
+        if capsChanged {
+            NotificationCenter.default.post(name: Self.capabilitiesDidChangeNotification, object: self)
         }
     }
 
@@ -512,6 +691,8 @@ public final class LyricsCoreEngine {
             self.isPlaying = false
             self.lyrics = []
             self.isLyricsLoading = false
+            self.lyricsStatus = .idle
+            self.lyricsOffset = 0.0
             lyrics_core_lyrics_clear(coreHandle)
             self.artworkTask?.cancel()
             self.artworkTask = nil
@@ -541,6 +722,7 @@ public final class LyricsCoreEngine {
         guard !track.name.isEmpty else {
             self.lyrics = []
             self.isLyricsLoading = false
+            self.lyricsStatus = .idle
             NotificationCenter.default.post(name: Self.lyricsDidChangeNotification, object: self)
             return
         }
@@ -553,6 +735,8 @@ public final class LyricsCoreEngine {
                         tPtr,
                         aPtr,
                         alPtr,
+                        track.duration,
+                        track.isStrictMusicSource,
                         0,
                         onRustLyricsReady
                     )
@@ -564,6 +748,7 @@ public final class LyricsCoreEngine {
             syncLyricsFromRust()
         } else {
             self.isLyricsLoading = lyrics_core_lyrics_is_loading(coreHandle)
+            self.lyricsStatus = LyricsStatusModel(rawValue: lyrics_core_lyrics_get_status(coreHandle)) ?? .loading
             if self.isLyricsLoading {
                 self.lyrics = []
                 NotificationCenter.default.post(name: Self.lyricsDidChangeNotification, object: self)
@@ -573,6 +758,7 @@ public final class LyricsCoreEngine {
 
     fileprivate func syncLyricsFromRust() {
         self.isLyricsLoading = lyrics_core_lyrics_is_loading(coreHandle)
+        self.lyricsStatus = LyricsStatusModel(rawValue: lyrics_core_lyrics_get_status(coreHandle)) ?? .idle
         guard let jsonPtr = lyrics_core_lyrics_get_json(coreHandle) else { return }
         defer { lyrics_core_free_string(jsonPtr) }
         let jsonStr = String(cString: jsonPtr)
@@ -599,7 +785,6 @@ public final class LyricsCoreEngine {
             return
         }
 
-        // Never cancel an already in-flight download for the same track unless forced by new URL/data
         if !force && inFlightArtworkKey == trackArtKey && artworkTask != nil {
             return
         }
@@ -625,12 +810,10 @@ public final class LyricsCoreEngine {
                 if Task.isCancelled { return }
 
                 let rawData: Data? = await Task.detached(priority: .userInitiated) {
-                    // 1. Embedded artwork bytes (MediaRemote / Local API / Swinsian)
                     if let embedded = track.artworkData, embedded.count > 64 {
                         return embedded
                     }
 
-                    // 2. Apple Music native artwork via serial OSA executor
                     if track.sourceID == "com.apple.Music" {
                         let result = MusicIPCBridge.fetchAppleMusicArtworkData(expectedID: track.id)
                         if let data = result.data {
@@ -638,7 +821,6 @@ public final class LyricsCoreEngine {
                         }
                     }
 
-                    // 3. Direct artwork URL (Spotify CDN / Pear YTM / Cider / MediaRemote)
                     if let rawURL = track.artworkURL, !rawURL.isEmpty {
                         let sanitizedPtr = rawURL.withCString { lyrics_core_sanitize_artwork_url($0) }
                         if let sPtr = sanitizedPtr {
@@ -653,7 +835,6 @@ public final class LyricsCoreEngine {
                         }
                     }
 
-                    // 4. Universal iTunes Search artwork fallback (covers TIDAL, Deezer, Web Players, VLC, etc.)
                     if !track.name.isEmpty {
                         let buf = track.name.withCString { tPtr in
                             track.artist.withCString { aPtr in
@@ -873,7 +1054,6 @@ public final class LyricsCoreEngine {
         }
     }
 
-    /// Dismisses the modal without discarding `.updateAvailable` badge/state ("Later" button)
     public func dismissUpdateModal() {
         if case .downloading = updateState {
             cancelUpdateDownload()
@@ -886,7 +1066,6 @@ public final class LyricsCoreEngine {
         NotificationCenter.default.post(name: Self.updateStateDidChangeNotification, object: self)
     }
 
-    /// Cancels an active download and resets update state
     public func cancelUpdateDownload() {
         lyrics_core_cancel_download(coreHandle)
         self.updateState = .idle
@@ -913,7 +1092,6 @@ public final class LyricsCoreEngine {
             let scriptContent = """
             #!/bin/bash
             set -e
-            # Wait for old app to exit (max 5s)
             for _ in $(seq 1 25); do
                 kill -0 \(pid) 2>/dev/null || break
                 sleep 0.2
@@ -932,7 +1110,6 @@ public final class LyricsCoreEngine {
                 exit 1
             fi
 
-            # Verify bundle signature integrity before replacing installed app
             if ! codesign --verify --deep --strict "$APP_SRC" >/dev/null 2>&1; then
                 exit 2
             fi

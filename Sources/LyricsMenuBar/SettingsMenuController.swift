@@ -1,6 +1,6 @@
 import AppKit
 
-// MARK: - Native NSMenu for Settings (Universal Multi-App Support + Full Parity)
+// MARK: - Native NSMenu for Settings & Right-Click Menu Bar Quick Menu (v2.1.0)
 @MainActor
 final class SettingsMenuController: NSObject {
     static let shared = SettingsMenuController()
@@ -8,6 +8,8 @@ final class SettingsMenuController: NSObject {
     private static var modalPresentationDepth: Int = 0
     static var isPresentingModal: Bool { modalPresentationDepth > 0 }
     static let modalPresentationDidEndNotification = Notification.Name("ModalPresentationDidEnd")
+
+    var isHUDPinned: Bool = false
 
     static func beginModalPresentation() {
         modalPresentationDepth += 1
@@ -30,46 +32,130 @@ final class SettingsMenuController: NSObject {
         return m
     }
 
+    // MARK: - Right-Click Menu Bar Quick Menu
+
+    func showQuickMenu(anchoredTo sender: NSView) {
+        let eng = LyricsCoreEngine.shared
+        let menu = makeMenu(title: "Lyrics Menu Bar")
+
+        // Now Playing header
+        if let track = eng.currentTrack {
+            let artistPart = track.artist.isEmpty ? "" : " — \(track.artist)"
+            let rawHeader = "♫ \(track.name)\(artistPart) (\(track.sourceDisplayName))"
+            let headerTitle = rawHeader.count > 48 ? String(rawHeader.prefix(46)) + "…" : rawHeader
+            let header = NSMenuItem(title: headerTitle, action: nil, keyEquivalent: "")
+            header.isEnabled = false
+            menu.addItem(header)
+        } else {
+            let header = NSMenuItem(title: "No Music Playing", action: nil, keyEquivalent: "")
+            header.isEnabled = false
+            menu.addItem(header)
+        }
+
+        let playTitle = eng.isPlaying ? "Pause" : "Play"
+        let playItem = NSMenuItem(title: playTitle, action: #selector(quickPlayPause), keyEquivalent: "")
+        playItem.target = self
+        playItem.isEnabled = eng.currentTrack != nil
+        menu.addItem(playItem)
+
+        let nextItem = NSMenuItem(title: "Next Track", action: #selector(quickNextTrack), keyEquivalent: "")
+        nextItem.target = self
+        nextItem.isEnabled = eng.currentTrack != nil
+        menu.addItem(nextItem)
+
+        let prevItem = NSMenuItem(title: "Previous Track", action: #selector(quickPrevTrack), keyEquivalent: "")
+        prevItem.target = self
+        prevItem.isEnabled = eng.currentTrack != nil
+        menu.addItem(prevItem)
+
+        menu.addItem(.separator())
+
+        // Lyrics Sync Offset quick submenu
+        let offsetMenu = buildOffsetSubmenu()
+        let offset = eng.lyricsOffset
+        let offsetLabel = abs(offset) >= 0.05
+            ? String(format: "Lyrics Sync Offset (%@%.1fs)", offset > 0 ? "+" : "", offset)
+            : "Lyrics Sync Offset (0.0s)"
+        let offsetItem = NSMenuItem(title: offsetLabel, action: nil, keyEquivalent: "")
+        offsetItem.submenu = offsetMenu
+        menu.addItem(offsetItem)
+
+        // Music Source quick submenu
+        let sourceItem = NSMenuItem(title: "Music Source", action: nil, keyEquivalent: "")
+        sourceItem.submenu = buildMusicSourceSubmenu()
+        menu.addItem(sourceItem)
+
+        // Browser Full-Sync Setup shortcut (shown when active source is a browser)
+        if let track = eng.currentTrack,
+           let desc = MusicSourceRegistry.shared.canonicalDescriptor(forBundleID: track.sourceID),
+           desc.category == .browser {
+            let syncLabel = eng.activeCapabilities.contains(.requiresBrowserJS)
+                ? "Enable Browser Full-Sync (\(desc.displayName))..."
+                : "Browser Full-Sync Setup (\(desc.displayName))..."
+            let syncItem = NSMenuItem(title: syncLabel, action: #selector(openBrowserSyncSetup), keyEquivalent: "")
+            syncItem.target = self
+            menu.addItem(syncItem)
+        }
+
+        let pinItem = NSMenuItem(title: "Pin HUD Always on Top", action: #selector(togglePinHUD), keyEquivalent: "")
+        pinItem.target = self
+        pinItem.state = isHUDPinned ? .on : .off
+        menu.addItem(pinItem)
+
+        menu.addItem(.separator())
+
+        // Nested full Settings submenu
+        let settingsRoot = NSMenuItem(title: "Settings", action: nil, keyEquivalent: "")
+        let settingsSub = makeMenu(title: "Settings")
+        populateSettingsMenu(into: settingsSub, includeQuit: false)
+        settingsRoot.submenu = settingsSub
+        menu.addItem(settingsRoot)
+
+        menu.addItem(.separator())
+
+        let quitItem = NSMenuItem(title: "Quit LyricsMenuBar", action: #selector(quit), keyEquivalent: "")
+        quitItem.target = self
+        menu.addItem(quitItem)
+
+        let pt = NSPoint(x: sender.bounds.minX, y: sender.bounds.minY - 4)
+        Self.beginModalPresentation()
+        defer { Self.endModalPresentation() }
+        menu.popUp(positioning: nil, at: pt, in: sender)
+    }
+
+    // MARK: - HUD Settings Menu
+
     func showMenu(anchoredTo sender: NSView) {
-        let ud = UserDefaults.standard
-        let showLyrics = ud.object(forKey: AppSettingKey.showLyrics) == nil ? true : ud.bool(forKey: AppSettingKey.showLyrics)
-        let showAlbumArt = ud.object(forKey: AppSettingKey.showAlbumArt) == nil ? true : ud.bool(forKey: AppSettingKey.showAlbumArt)
-        let lyricsFocusMode = ud.object(forKey: AppSettingKey.lyricsFocusMode) == nil ? true : ud.bool(forKey: AppSettingKey.lyricsFocusMode)
-        let lyricsMaxWidth = ud.object(forKey: AppSettingKey.lyricsMaxWidth) == nil ? 200 : ud.integer(forKey: AppSettingKey.lyricsMaxWidth)
+        let menu = makeMenu()
+        populateSettingsMenu(into: menu, includeQuit: true)
+
+        let pt = NSPoint(x: sender.bounds.minX, y: sender.bounds.minY - 5)
+        Self.beginModalPresentation()
+        defer { Self.endModalPresentation() }
+        menu.popUp(positioning: nil, at: pt, in: sender)
+    }
+
+    private func buildOffsetSubmenu() -> NSMenu {
+        let m = makeMenu(title: "Lyrics Sync Offset")
+        let steps: [(String, Int)] = [
+            ("Earlier −1.0s", -10),
+            ("Earlier −0.5s", -5),
+            ("Reset (0.0s)", 0),
+            ("Later +0.5s", 5),
+            ("Later +1.0s", 10),
+        ]
+        for (title, tenths) in steps {
+            let item = NSMenuItem(title: title, action: #selector(adjustOffsetMenu(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = tenths
+            m.addItem(item)
+        }
+        return m
+    }
+
+    private func buildMusicSourceSubmenu() -> NSMenu {
         let sourceSelection = MusicIPCBridge.shared.sourceSelection
         let universalEnabled = MusicIPCBridge.shared.universalNowPlayingEnabled
-        let isUltraLight = AppPerformance.isUltraLightMode
-        let specularEdgeEnabled = ud.object(forKey: AppSettingKey.specularEdgeEnabled) == nil ? !AppPerformance.defaultUltraLightMode : ud.bool(forKey: AppSettingKey.specularEdgeEnabled)
-        let hapticIntensity = ud.integer(forKey: AppSettingKey.hapticIntensity)
-        let hapticActuatorType = ud.integer(forKey: AppSettingKey.hapticActuatorType)
-        let audioFeaturesEnabled = ud.object(forKey: AppSettingKey.audioFeaturesEnabled) == nil ? (AppCapabilities.supportsAudioTap && !AppPerformance.defaultUltraLightMode) : ud.bool(forKey: AppSettingKey.audioFeaturesEnabled)
-        let waveformBars = ud.object(forKey: AppSettingKey.waveformBars) == nil ? ((AppPerformance.defaultUltraLightMode || !AppCapabilities.supportsAudioTap) ? 0 : 14) : ud.integer(forKey: AppSettingKey.waveformBars)
-
-        let menu = makeMenu()
-
-        // ── 1. General Submenu ─────────────────────────────────────────────
-        let generalItem = NSMenuItem(title: "General", action: nil, keyEquivalent: "")
-        let generalMenu = makeMenu(title: "General")
-
-        let lyricsItem = NSMenuItem(title: "Lyrics in Menu Bar", action: #selector(toggleLyrics), keyEquivalent: "")
-        lyricsItem.target = self
-        lyricsItem.state = showLyrics ? .on : .off
-        generalMenu.addItem(lyricsItem)
-
-        let albumItem = NSMenuItem(title: "Album Cover", action: #selector(toggleAlbum), keyEquivalent: "")
-        albumItem.target = self
-        albumItem.state = showAlbumArt ? .on : .off
-        generalMenu.addItem(albumItem)
-
-        let loginItem = NSMenuItem(title: "Launch at Login", action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
-        loginItem.target = self
-        loginItem.state = LaunchAtLoginManager.isEnabled ? .on : .off
-        generalMenu.addItem(loginItem)
-
-        generalMenu.addItem(.separator())
-
-        // Dynamic Universal Music Source Submenu
-        let sourceItem = NSMenuItem(title: "Music Source", action: nil, keyEquivalent: "")
         let sourceMenu = makeMenu(title: "Music Source")
 
         let activeLabel = LyricsCoreEngine.shared.currentTrack?.sourceDisplayName
@@ -116,12 +202,61 @@ final class SettingsMenuController: NSObject {
                 item.state = (sourceSelection == .specific(bundleID: desc.id)) ? .on : .off
                 browserMenu.addItem(item)
             }
+            browserMenu.addItem(.separator())
+            let setupItem = NSMenuItem(title: "Browser Full-Sync Setup...", action: #selector(openBrowserSyncSetup), keyEquivalent: "")
+            setupItem.target = self
+            browserMenu.addItem(setupItem)
+
             browserParent.submenu = browserMenu
             sourceMenu.addItem(browserParent)
         }
 
-        sourceItem.submenu = sourceMenu
+        return sourceMenu
+    }
+
+    private func populateSettingsMenu(into menu: NSMenu, includeQuit: Bool) {
+        let ud = UserDefaults.standard
+        let showLyrics = ud.object(forKey: AppSettingKey.showLyrics) == nil ? true : ud.bool(forKey: AppSettingKey.showLyrics)
+        let showAlbumArt = ud.object(forKey: AppSettingKey.showAlbumArt) == nil ? true : ud.bool(forKey: AppSettingKey.showAlbumArt)
+        let lyricsFocusMode = ud.object(forKey: AppSettingKey.lyricsFocusMode) == nil ? true : ud.bool(forKey: AppSettingKey.lyricsFocusMode)
+        let lyricsMaxWidth = ud.object(forKey: AppSettingKey.lyricsMaxWidth) == nil ? 200 : ud.integer(forKey: AppSettingKey.lyricsMaxWidth)
+        let isUltraLight = AppPerformance.isUltraLightMode
+        let specularEdgeEnabled = ud.object(forKey: AppSettingKey.specularEdgeEnabled) == nil ? !AppPerformance.defaultUltraLightMode : ud.bool(forKey: AppSettingKey.specularEdgeEnabled)
+        let hapticIntensity = ud.integer(forKey: AppSettingKey.hapticIntensity)
+        let hapticActuatorType = ud.integer(forKey: AppSettingKey.hapticActuatorType)
+        let audioFeaturesEnabled = ud.object(forKey: AppSettingKey.audioFeaturesEnabled) == nil ? (AppCapabilities.supportsAudioTap && !AppPerformance.defaultUltraLightMode) : ud.bool(forKey: AppSettingKey.audioFeaturesEnabled)
+        let waveformBars = ud.object(forKey: AppSettingKey.waveformBars) == nil ? ((AppPerformance.defaultUltraLightMode || !AppCapabilities.supportsAudioTap) ? 0 : 14) : ud.integer(forKey: AppSettingKey.waveformBars)
+
+        // ── 1. General Submenu ─────────────────────────────────────────────
+        let generalItem = NSMenuItem(title: "General", action: nil, keyEquivalent: "")
+        let generalMenu = makeMenu(title: "General")
+
+        let lyricsItem = NSMenuItem(title: "Lyrics in Menu Bar", action: #selector(toggleLyrics), keyEquivalent: "")
+        lyricsItem.target = self
+        lyricsItem.state = showLyrics ? .on : .off
+        generalMenu.addItem(lyricsItem)
+
+        let albumItem = NSMenuItem(title: "Album Cover", action: #selector(toggleAlbum), keyEquivalent: "")
+        albumItem.target = self
+        albumItem.state = showAlbumArt ? .on : .off
+        generalMenu.addItem(albumItem)
+
+        let loginItem = NSMenuItem(title: "Launch at Login", action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
+        loginItem.target = self
+        loginItem.state = LaunchAtLoginManager.isEnabled ? .on : .off
+        generalMenu.addItem(loginItem)
+
+        let pinItem = NSMenuItem(title: "Pin HUD Always on Top", action: #selector(togglePinHUD), keyEquivalent: "")
+        pinItem.target = self
+        pinItem.state = isHUDPinned ? .on : .off
+        generalMenu.addItem(pinItem)
+
+        generalMenu.addItem(.separator())
+
+        let sourceItem = NSMenuItem(title: "Music Source", action: nil, keyEquivalent: "")
+        sourceItem.submenu = buildMusicSourceSubmenu()
         generalMenu.addItem(sourceItem)
+
         generalItem.submenu = generalMenu
         menu.addItem(generalItem)
 
@@ -133,6 +268,14 @@ final class SettingsMenuController: NSObject {
         focusItem.target = self
         focusItem.state = lyricsFocusMode ? .on : .off
         lyricsSectionMenu.addItem(focusItem)
+
+        let offset = LyricsCoreEngine.shared.lyricsOffset
+        let offsetTitle = abs(offset) >= 0.05
+            ? String(format: "Lyrics Sync Offset (%@%.1fs)", offset > 0 ? "+" : "", offset)
+            : "Lyrics Sync Offset (0.0s)"
+        let offsetItem = NSMenuItem(title: offsetTitle, action: nil, keyEquivalent: "")
+        offsetItem.submenu = buildOffsetSubmenu()
+        lyricsSectionMenu.addItem(offsetItem)
 
         let widthItem = NSMenuItem(title: "Lyrics Width", action: nil, keyEquivalent: "")
         let widthMenu = makeMenu(title: "Lyrics Width")
@@ -278,16 +421,34 @@ final class SettingsMenuController: NSObject {
         aboutItem.target = self
         menu.addItem(aboutItem)
 
-        menu.addItem(.separator())
+        if includeQuit {
+            menu.addItem(.separator())
+            let quitItem = NSMenuItem(title: "Quit LyricsMenuBar", action: #selector(quit), keyEquivalent: "")
+            quitItem.target = self
+            menu.addItem(quitItem)
+        }
+    }
 
-        let quitItem = NSMenuItem(title: "Quit LyricsMenuBar", action: #selector(quit), keyEquivalent: "")
-        quitItem.target = self
-        menu.addItem(quitItem)
+    // MARK: - Actions
 
-        let pt = NSPoint(x: sender.bounds.minX, y: sender.bounds.minY - 5)
-        Self.beginModalPresentation()
-        defer { Self.endModalPresentation() }
-        menu.popUp(positioning: nil, at: pt, in: sender)
+    @objc private func quickPlayPause() { MusicIPCBridge.shared.playPause() }
+    @objc private func quickNextTrack() { MusicIPCBridge.shared.nextTrack() }
+    @objc private func quickPrevTrack() { MusicIPCBridge.shared.previousTrack() }
+
+    @objc private func adjustOffsetMenu(_ sender: NSMenuItem) {
+        if sender.tag == 0 {
+            LyricsCoreEngine.shared.setLyricsOffset(0.0)
+        } else {
+            LyricsCoreEngine.shared.adjustLyricsOffset(by: Double(sender.tag) / 10.0)
+        }
+    }
+
+    @objc private func togglePinHUD() {
+        NotificationCenter.default.post(name: Notification.Name("TogglePinHUD"), object: nil)
+    }
+
+    @objc private func openBrowserSyncSetup() {
+        NotificationCenter.default.post(name: Notification.Name("OpenBrowserSyncSetup"), object: nil)
     }
 
     @objc private func checkForUpdates() {
@@ -322,7 +483,7 @@ final class SettingsMenuController: NSObject {
         let alert = NSAlert()
         let modeLabel = AppPerformance.isUltraLightMode ? "60 FPS Lightweight" : "Standard Glass"
         alert.messageText = "Lyrics Menu Bar \(eng.currentVersion) (Build \(eng.currentBuild))"
-        alert.informativeText = "Rust Core Engine + Pure AppKit 60 FPS HUD (\(modeLabel))\nUniversal Streaming Support: Spotify, Apple Music, YouTube Music, TIDAL, Deezer, Qobuz, SoundCloud, Cider, VLC, Swinsian, VOX & Web Players.\n\nLicensed under the MIT License\nCopyright © 2026 Puwadon and Contributors\n\nOpen Source & Free."
+        alert.informativeText = "Rust Core Engine + Pure AppKit 60 FPS HUD (\(modeLabel))\nFull Bi-Directional Seek & Sync across Spotify, Apple Music, YouTube Music, TIDAL, Deezer, Qobuz, SoundCloud, Cider, VLC, Swinsian, VOX & Web Browsers.\n\nShortcuts (HUD open): Space Play/Pause · ←/→ Seek ±5s · [ / ] Offset ±0.5s · P Pin HUD · ⌘C Copy Line.\n\nLicensed under the MIT License\nCopyright © 2026 Puwadon and Contributors"
         alert.addButton(withTitle: "OK")
         NSApp.activate(ignoringOtherApps: true)
         alert.runModal()
@@ -381,7 +542,6 @@ final class SettingsMenuController: NSObject {
 
     @objc private func setHaptic(_ sender: NSMenuItem) {
         UserDefaults.standard.set(sender.tag, forKey: AppSettingKey.hapticIntensity)
-        // Auto-enable Audio Tap when turning on Haptics so beat detection works immediately
         if sender.tag > 0 && AppCapabilities.supportsAudioTap {
             let ud = UserDefaults.standard
             if !ud.bool(forKey: AppSettingKey.audioFeaturesEnabled) {

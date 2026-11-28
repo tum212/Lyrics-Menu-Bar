@@ -20,6 +20,20 @@ struct SpoticatApp {
 final class KeyablePanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
+
+    var onKeyCommand: ((NSEvent) -> Bool)?
+
+    override func keyDown(with event: NSEvent) {
+        if onKeyCommand?(event) == true { return }
+        super.keyDown(with: event)
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if event.type == .keyDown, onKeyCommand?(event) == true {
+            return true
+        }
+        return super.performKeyEquivalent(with: event)
+    }
 }
 
 let appLogger = Logger(subsystem: "com.lyricsmenubar.app", category: "General")
@@ -51,10 +65,13 @@ final class AtomicBool: @unchecked Sendable {
 
 @MainActor
 class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
-    var panel: NSPanel!
+    var panel: KeyablePanel!
     var glassView: HUDGlassView!
     var hudContentView: HUDContentView!
     var isGenieAnimating: Bool = false
+    var isHUDPinned: Bool = false
+    private var tempPinnedUntil: CFTimeInterval = 0
+    private var hasCustomPinnedPosition: Bool = false
 
     // Rust Core + Thin Bridges
     let coreEngine = LyricsCoreEngine.shared
@@ -124,6 +141,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         nc.addObserver(self, selector: #selector(handleScreenParametersChanged), name: NSApplication.didChangeScreenParametersNotification, object: nil)
         nc.addObserver(self, selector: #selector(handleModalPresentationEnded), name: SettingsMenuController.modalPresentationDidEndNotification, object: nil)
         nc.addObserver(self, selector: #selector(handleLowPowerModeChanged), name: Notification.Name.NSProcessInfoPowerStateDidChange, object: nil)
+        nc.addObserver(self, selector: #selector(handleTogglePinHUDNotification), name: Notification.Name("TogglePinHUD"), object: nil)
+        nc.addObserver(self, selector: #selector(handleOpenBrowserSyncNotification), name: Notification.Name("OpenBrowserSyncSetup"), object: nil)
 
         let wnc = NSWorkspace.shared.notificationCenter
         wnc.addObserver(self, selector: #selector(handleSystemWillSleep), name: NSWorkspace.willSleepNotification, object: nil)
@@ -147,6 +166,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         panel.titlebarAppearsTransparent = true
         panel.titleVisibility = .hidden
         panel.level = .floating
+        panel.acceptsMouseMovedEvents = true
+        panel.onKeyCommand = { [weak self] event in
+            self?.handlePanelKeyCommand(event) ?? false
+        }
 
         let glassView = HUDGlassView(frame: NSRect(x: 0, y: 0, width: 480, height: 240))
         glassView.autoresizingMask = [.width, .height]
@@ -154,6 +177,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
         let hudContent = HUDContentView(frame: NSRect(x: 0, y: 0, width: 480, height: 240))
         hudContent.autoresizingMask = [.width, .height]
+        hudContent.onTogglePin = { [weak self] in
+            self?.togglePinHUD()
+        }
+        hudContent.onTemporaryPinForSetup = { [weak self] in
+            self?.temporaryPinForSetup()
+        }
         self.hudContentView = hudContent
         glassView.addSubview(hudContent)
 
@@ -166,8 +195,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if let button = self.statusItem.button {
             button.image = idlePlaySymbol
             button.imagePosition = .imageOnly
-            button.action = #selector(togglePopover(_:))
+            button.action = #selector(handleStatusBarClick(_:))
             button.target = self
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
 
             let canvas = MenuBarCanvasView(frame: button.bounds)
             canvas.autoresizingMask = [.width, .height]
@@ -290,15 +320,138 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
+    private var isDismissGuarded: Bool {
+        isHUDPinned || CACurrentMediaTime() < tempPinnedUntil || isUpdateInProgress()
+    }
+
     @objc private func handleModalPresentationEnded() {
         guard let panel = self.panel, panel.isVisible, !isGenieAnimating else { return }
         if !NSApp.isActive {
-            // User clicked outside to dismiss the menu — close HUD cleanly instead of leaving it orphaned
-            if !isUpdateInProgress() {
+            // User clicked outside to dismiss the menu — close HUD cleanly unless pinned/updating
+            if !isDismissGuarded {
                 animateGenieClose()
             }
         } else {
             panel.makeKeyAndOrderFront(nil)
+        }
+    }
+
+    @objc private func handleTogglePinHUDNotification() {
+        togglePinHUD()
+    }
+
+    @objc private func handleOpenBrowserSyncNotification() {
+        if panel?.isVisible != true {
+            animateGenieOpen()
+        }
+        hudContentView?.showBrowserSyncSetup()
+    }
+
+    func togglePinHUD() {
+        isHUDPinned.toggle()
+        SettingsMenuController.shared.isHUDPinned = isHUDPinned
+        panel?.isMovableByWindowBackground = isHUDPinned
+        if !isHUDPinned {
+            hasCustomPinnedPosition = false
+        }
+        hudContentView?.setPinnedUI(isHUDPinned)
+    }
+
+    func temporaryPinForSetup() {
+        tempPinnedUntil = CACurrentMediaTime() + 30.0
+    }
+
+    private func handlePanelKeyCommand(_ event: NSEvent) -> Bool {
+        let mods = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let keyCode = event.keyCode
+        let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
+
+        // Esc: close active overlay first, otherwise dismiss HUD
+        if keyCode == 53 {
+            if hudContentView?.dismissActiveModalIfAny() != true {
+                animateGenieClose()
+            }
+            return true
+        }
+
+        // ⌘C: copy hovered or active lyric line
+        if mods.contains(.command) && chars == "c" {
+            if hudContentView?.lyricsView.copyHoveredOrActiveLine() != nil {
+                hudContentView?.showToast("✓ Copied lyric")
+            }
+            return true
+        }
+
+        // ⌘, : open Settings menu
+        if mods.contains(.command) && chars == "," {
+            hudContentView?.openSettingsMenu()
+            return true
+        }
+
+        // P or ⌘P: toggle Pin HUD
+        if (mods.isEmpty || mods == .command) && chars == "p" {
+            togglePinHUD()
+            return true
+        }
+
+        // Space: Play / Pause
+        if keyCode == 49 && mods.isEmpty {
+            musicIPC.playPause()
+            hudContentView?.pulsePlayPauseButton()
+            return true
+        }
+
+        // ← / → : Seek ±5s (Shift: ±15s)
+        if keyCode == 123 || keyCode == 124 {
+            let step: Double = mods.contains(.shift) ? 15.0 : 5.0
+            let delta = keyCode == 124 ? step : -step
+            if coreEngine.activeCapabilities.contains(.canSeek) {
+                _ = musicIPC.seekBy(delta: delta)
+                hudContentView?.showToast(delta > 0 ? "Seek +\(Int(step))s" : "Seek −\(Int(step))s")
+            } else if coreEngine.activeCapabilities.contains(.requiresBrowserJS) {
+                hudContentView?.showBrowserSyncSetup()
+            } else {
+                hudContentView?.showToast("Seek unavailable for \(coreEngine.currentTrack?.sourceDisplayName ?? "this player")")
+            }
+            return true
+        }
+
+        // [ / ] / \ : Lyrics Sync Offset −0.5s / +0.5s / Reset
+        if mods.isEmpty && (chars == "[" || chars == "]" || chars == "\\") {
+            if chars == "\\" {
+                coreEngine.setLyricsOffset(0.0)
+                hudContentView?.showToast("Lyrics Offset Reset (0.0s)")
+            } else {
+                let d: Double = chars == "]" ? 0.5 : -0.5
+                coreEngine.adjustLyricsOffset(by: d)
+                let v = coreEngine.lyricsOffset
+                hudContentView?.showToast(String(format: "Lyrics Offset %@%.1fs", v >= 0 ? "+" : "", v))
+            }
+            return true
+        }
+
+        // ↑ / ↓ : Scroll lyrics stream manually
+        if keyCode == 126 || keyCode == 125 {
+            hudContentView?.lyricsView.scrollByStep(keyCode == 125 ? 44.0 : -44.0)
+            return true
+        }
+
+        return false
+    }
+
+    @objc private func handleStatusBarClick(_ sender: AnyObject?) {
+        if let event = NSApp.currentEvent,
+           (event.type == .rightMouseUp || event.modifierFlags.contains(.control)),
+           let button = statusItem?.button {
+            SettingsMenuController.shared.showQuickMenu(anchoredTo: button)
+            return
+        }
+        togglePopover(sender)
+    }
+
+    func windowDidMove(_ notification: Notification) {
+        if isHUDPinned {
+            hasCustomPinnedPosition = true
         }
     }
 
@@ -352,10 +505,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         isGenieAnimating = true
 
         let geom = computeButtonGeometry()
-        panel.setFrame(NSRect(x: geom.xPos, y: geom.yPos, width: 480, height: 240), display: true)
+        if !(isHUDPinned && hasCustomPinnedPosition) {
+            panel.setFrame(NSRect(x: geom.xPos, y: geom.yPos, width: 480, height: 240), display: true)
+        }
         panel.invalidateShadow()
 
         coreEngine.isPanelVisible = true
+        hudContentView?.tickScrubberNow()
         hudContentView?.lyricsView.snapScrollToActive()
         hudContentView?.lyricsView.renderNow(force: true)
         syncMenuBarTimerState()
@@ -390,7 +546,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 layer.transform = CATransform3DIdentity
                 layer.opacity = 1.0
                 self.isGenieAnimating = false
-                if !panel.isKeyWindow && !SettingsMenuController.isPresentingModal && !self.isUpdateInProgress() {
+                if !panel.isKeyWindow && !SettingsMenuController.isPresentingModal && !self.isDismissGuarded {
                     self.animateGenieClose()
                 }
             }
@@ -438,7 +594,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             layer.transform = CATransform3DIdentity
             layer.opacity = 1.0
             self.isGenieAnimating = false
-            if !panel.isKeyWindow && !SettingsMenuController.isPresentingModal && !self.isUpdateInProgress() {
+            if !panel.isKeyWindow && !SettingsMenuController.isPresentingModal && !self.isDismissGuarded {
                 self.animateGenieClose()
             }
         }
@@ -547,7 +703,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func windowDidResignKey(_ notification: Notification) {
         guard !SettingsMenuController.isPresentingModal else { return }
-        guard !isUpdateInProgress() else { return }
+        guard !isDismissGuarded else { return }
         if let window = notification.object as? NSWindow, window == panel {
             if panel?.isVisible == true && !isGenieAnimating {
                 animateGenieClose()
@@ -782,8 +938,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if !lyricsRequested && vizWidth <= 0 && artWidth <= 0 {
                 showIdleButtonFallback()
                 if panel?.isVisible == true {
+                    hudContentView?.tickScrubberNow()
                     hudContentView?.lyricsView.renderFrame(
-                        currentTime: coreEngine.currentTime(),
+                        currentTime: coreEngine.lyricsTime(),
                         deltaTime: deltaTime,
                         isPlaying: coreEngine.isPlaying
                     )
@@ -998,8 +1155,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             )
 
             if panel?.isVisible == true {
+                hudContentView?.tickScrubberNow()
                 hudContentView?.lyricsView.renderFrame(
-                    currentTime: coreEngine.currentTime(),
+                    currentTime: coreEngine.lyricsTime(),
                     deltaTime: deltaTime,
                     isPlaying: coreEngine.isPlaying
                 )

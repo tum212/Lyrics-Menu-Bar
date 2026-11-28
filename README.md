@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <strong>v2.0.0 — Rust Core Engine + Pure AppKit 60 FPS Universal Lyrics, Floating Glass HUD, Process-Tree Audio Visualizer &amp; Force Touch Haptics for macOS 13.0+.</strong>
+  <strong>v2.1.0 — Rust Core Engine + Pure AppKit 60 FPS Universal Lyrics, Bi-Directional Browser Seek, Timeline Scrubber, Floating Glass HUD, Audio Visualizer &amp; Force Touch Haptics for macOS 13.0+.</strong>
 </p>
 
 <p align="center">
@@ -13,7 +13,7 @@
   <img src="https://img.shields.io/badge/Core-Rust%20Staticlib-DEA584?style=flat-square&logo=rust" alt="Rust">
   <img src="https://img.shields.io/badge/UI-Pure%20AppKit%20%2F%20CALayer-orange?style=flat-square&logo=swift" alt="AppKit">
   <img src="https://img.shields.io/badge/SwiftUI-0%25-brightgreen?style=flat-square" alt="Zero SwiftUI">
-  <img src="https://img.shields.io/badge/Release-v2.0.0-emerald?style=flat-square" alt="Version">
+  <img src="https://img.shields.io/badge/Release-v2.1.0-emerald?style=flat-square" alt="Version">
   <img src="https://img.shields.io/badge/Architecture-Apple%20Silicon%20%2F%20Intel-purple?style=flat-square" alt="Arch">
   <img src="https://img.shields.io/badge/License-MIT-green?style=flat-square" alt="License">
 </p>
@@ -37,14 +37,17 @@
 
 ---
 
-## What's New in v2.0.0
+## What's New in v2.1.0
 
-- **Rust Core Engine (`liblyrics_core.a`)**: Rebuilt the entire DSP, haptics, lyrics parsing/fetching, playback clock, color extraction, and OTA updater engine in Rust — compiled ahead-of-time into a universal Mach-O static library embedded inside the single executable (**no Rust/Xcode runtime required on user Macs**).
-- **100% Zero-SwiftUI Pure AppKit / `CALayer` UI**: Eliminated SwiftUI (`SwiftUICore`, `NSHostingView`, `TimelineView`) completely for locked **60 FPS VSync** smoothness even on fanless Intel Macs such as the **MacBook 12" (2017 Core m3)**, with **`0 Hz` / `0%` CPU** when paused or idle.
-- **Universal Multi-App & Web Streaming Engine**: Goes far beyond Spotify & Apple Music — now supports **YouTube Music (Desktop & Web)**, **TIDAL**, **Deezer**, **Qobuz**, **Amazon Music**, **SoundCloud**, **Cider**, **Swinsian**, **VOX**, **VLC**, **Doppler**, **Cog**, **IINA**, **Bandcamp**, and **YouTube** across **Safari, Chrome, Brave, Arc, Edge, Vivaldi, Opera, and Firefox**.
-- **Process-Tree CoreAudio Tap**: Automatically discovers Electron, Chromium, and Safari `WebKit.GPU` / `WebKit.WebContent` helper subprocesses so the real-time waveform visualizer & Force Touch beat haptics work across desktop apps and web browsers alike.
-- **Auto-Fade Hover HUD Controls**: Top-right Settings (`...`) and Close (`^`) glass buttons stay unobtrusively hidden while reading lyrics, fade smoothly in on mouse hover/movement, and fade back out after 2 seconds of stillness.
-- **Multilingual Typography & Thai/CJK Precision**: 22pt menu bar text clearance prevents upper Thai tone mark clipping, grapheme-safe HUD line wrapping handles unspaced Thai/CJK scripts cleanly, and fuzzy lyric matching preserves Thai vowels/tones and Japanese dakuten.
+- **Bi-Directional Browser Seek & Full Sync**: Full timeline scrubbing, click-to-seek on any lyric line, Play/Pause, Next, Previous, `playbackRate` (`0.5x`–`2x`) tracking, and YouTube Ad detection across **Safari, Chrome, Brave, Arc, Edge, Vivaldi, Opera** (YouTube, YouTube Music, Spotify Web, Apple Music Web, SoundCloud, TIDAL Web, Deezer) and **YTMDesktop (`:9863`)**, protected by a `1.5s` Rust Seek-Hold Grace Window.
+- **Interactive Timeline Scrubber & Guided 10-Second Setup**: 60 FPS pure AppKit scrubber with hover thumb, elapsed / `−remaining` toggle, active source app badge, honest sync indicators (`Enable Sync` pill when browser JS-from-Apple-Events is off), and an in-HUD guided setup card with live `Re-check`.
+- **Per-Track Lyrics Offset & 1-Click "Sync Lyrics to This Line"**: Right-click any lyric line to snap lyrics immediately to your current playback position (perfect for YouTube music videos with long intros) or nudge ±0.5s with `[` / `]` / `\` — persisted per track in a 500-entry LRU store.
+- **Duration-Scored Matching & Non-Music YouTube Gating**: LRCLIB queries now pass track duration and rank candidates by duration delta & version-tag parity, while non-music YouTube videos (reviews, podcasts, vlogs) are cleanly skipped instead of fetching false lyrics.
+- **Power-User HUD Workflow**: **Pin HUD Always on Top** (draggable), full HUD keyboard shortcuts (`Space`, `←/→`, `[/]/\`, `↑/↓`, `⌘C`, `P`, `⌘,`, `Esc`), Right-Click Lyric Context Menu, and Right-Click Menu Bar Quick Menu.
+
+### Built on the v2.0.0 Rust + Pure AppKit Foundation
+- **Rust Core Engine (`liblyrics_core.a`)**: Zero-alloc 4096-pt `realfft` DSP, Condvar Force Touch beat haptics, LRC/eLRC/TTML/Plain parsers, monotonic playback clock, 12-hue palette extractor, and atomic streaming OTA updater (**zero Rust/Xcode runtime required on user Macs**).
+- **100% Zero-SwiftUI Pure AppKit / `CALayer` UI**: Locked **60 FPS VSync** smoothness on Apple Silicon and Intel MacBook 12" (2017 Core m3) with `0 Hz` idle sleep and Thai/CJK typography precision.
 
 ---
 
@@ -140,7 +143,7 @@ Unsupported macOS 14.2+ tap features are automatically greyed out on macOS 13 Ve
 > [!NOTE]
 > **End users do NOT need Rust, Cargo, or Xcode installed.** The Rust engine is statically compiled into the universal macOS executable (`otool -L` links only standard macOS system frameworks).
 
-1. Download **`LyricsMenuBar-2.0.0.dmg`** (~7.5 MB Universal `arm64` + `x86_64`) from [GitHub Releases](https://github.com/tum212/Lyrics-Menu-Bar/releases).
+1. Download **`LyricsMenuBar-2.1.0.dmg`** (~7.6 MB Universal `arm64` + `x86_64`) from [GitHub Releases](https://github.com/tum212/Lyrics-Menu-Bar/releases).
 2. Drag **Lyrics Menu Bar** into `/Applications`.
 3. Open **Lyrics Menu Bar** from `/Applications` or Spotlight and allow **Automation** permissions when prompted *(and **System Audio Recording** on macOS 14.2+ if using the live waveform visualizer or haptics)*.
 

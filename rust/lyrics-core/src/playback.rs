@@ -42,10 +42,33 @@ pub struct MenuBarLyricResolved {
     pub sparkle_cycle_time: f64,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
+pub enum ClockMode {
+    Exact = 0,
+    Approximate = 1,
+}
+
+impl ClockMode {
+    pub fn from_i32(v: i32) -> Self {
+        if v == 1 {
+            Self::Approximate
+        } else {
+            Self::Exact
+        }
+    }
+}
+
 pub struct PlaybackEngine {
     pub current_track: Option<PlaybackTrack>,
     pub is_playing: bool,
     pub playback_position: f64,
+    pub playback_rate: f64,
+    pub capabilities: u32,
+    pub clock_mode: ClockMode,
+    pub lyrics_offset: f64,
+    pub seek_hold_until_mono: f64,
+    pub seek_hold_target: f64,
     pub last_update_mono: f64,
     pub last_monotonic_time: f64,
     pub monotonic_track_id: String,
@@ -94,6 +117,12 @@ impl PlaybackEngine {
             current_track: None,
             is_playing: false,
             playback_position: 0.0,
+            playback_rate: 1.0,
+            capabilities: 0,
+            clock_mode: ClockMode::Exact,
+            lyrics_offset: 0.0,
+            seek_hold_until_mono: 0.0,
+            seek_hold_target: 0.0,
             last_update_mono: 0.0,
             last_monotonic_time: 0.0,
             monotonic_track_id: String::new(),
@@ -109,12 +138,16 @@ impl PlaybackEngine {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn update_playback_state(
         &mut self,
         track: PlaybackTrack,
         position: f64,
         is_playing: bool,
         source_id: String,
+        playback_rate: f64,
+        capabilities: u32,
+        clock_mode: ClockMode,
         now_mono: f64,
         now_unix: f64,
     ) -> PlaybackDelta {
@@ -128,22 +161,36 @@ impl PlaybackEngine {
         } else {
             0.0
         };
+        let safe_rate = if playback_rate.is_finite() && playback_rate > 0.0 {
+            playback_rate.clamp(0.25, 4.0)
+        } else {
+            1.0
+        };
 
         let track_changed = match &self.current_track {
             None => !track.name.trim().is_empty(),
             Some(cur) => {
-                cur.name.to_lowercase() != track.name.to_lowercase()
+                let distinct_yt_vid = cur.id.starts_with("yt:")
+                    && track.id.starts_with("yt:")
+                    && cur.id != track.id;
+                distinct_yt_vid
+                    || cur.name.to_lowercase() != track.name.to_lowercase()
                     || cur.artist.to_lowercase() != track.artist.to_lowercase()
                     || cur.source_id != source_id
             }
         };
 
-        // Preserve previous artwork_url BEFORE computing artwork_url_changed so omitted URLs don't trigger spurious reloads
+        // Preserve previous artwork_url & non-zero duration BEFORE computing deltas
         let mut merged = track;
         merged.source_id = source_id.clone();
-        if !track_changed && merged.artwork_url.is_empty() {
+        if !track_changed {
             if let Some(cur) = &self.current_track {
-                merged.artwork_url = cur.artwork_url.clone();
+                if merged.artwork_url.is_empty() {
+                    merged.artwork_url = cur.artwork_url.clone();
+                }
+                if merged.duration <= 0.0 && cur.duration > 0.0 {
+                    merged.duration = cur.duration;
+                }
             }
         }
         let artwork_url_changed = match &self.current_track {
@@ -153,24 +200,64 @@ impl PlaybackEngine {
 
         let play_state_changed = self.is_playing != is_playing;
         let source_changed = !source_id.is_empty() && self.active_source_id != source_id;
+        let mode_upgraded = self.clock_mode == ClockMode::Approximate && clock_mode == ClockMode::Exact;
 
-        let expected = if self.is_playing {
-            self.playback_position + (now_mono - self.last_update_mono).max(0.0)
-        } else {
-            self.playback_position
-        };
-        let delta = safe_pos - expected;
+        self.capabilities = capabilities;
+        self.clock_mode = clock_mode;
 
-        if track_changed || play_state_changed || delta < -0.25 || delta > 1.2 {
+        if track_changed {
+            self.lyrics_offset = 0.0;
+            self.seek_hold_until_mono = 0.0;
+            self.playback_rate = safe_rate;
             self.playback_position = safe_pos;
             self.last_update_mono = now_mono;
             self.last_monotonic_time = safe_pos;
             self.monotonic_track_id = merged.id.clone();
-        } else {
-            self.playback_position = safe_pos;
+            self.track_changed_unix = now_unix;
+            self.last_sparkle_track_id = merged.id.clone();
+        } else if clock_mode == ClockMode::Approximate {
+            // In Approximate mode, NEVER overwrite local clock with 0.0 on repeated polls;
+            // snapshot current interpolated position on play/pause transitions.
+            let snap = self.current_time(now_mono);
+            self.playback_position = snap;
             self.last_update_mono = now_mono;
-            if delta.abs() > 0.35 {
-                self.last_monotonic_time = safe_pos;
+            self.last_monotonic_time = snap;
+            self.playback_rate = safe_rate;
+        } else {
+            // Exact clock mode with 1.5s Seek-Hold Grace Window
+            let in_seek_hold = now_mono < self.seek_hold_until_mono;
+            let seek_confirmed = (safe_pos - self.seek_hold_target).abs() <= 1.5;
+
+            if in_seek_hold && !seek_confirmed && !play_state_changed {
+                // Ignore stale pre-seek poll while waiting for player to settle
+                self.playback_rate = safe_rate;
+            } else {
+                if in_seek_hold && seek_confirmed {
+                    self.seek_hold_until_mono = 0.0;
+                }
+                let expected = if self.is_playing {
+                    self.playback_position
+                        + (now_mono - self.last_update_mono).max(0.0) * self.playback_rate
+                } else {
+                    self.playback_position
+                };
+                let delta = safe_pos - expected;
+                let back_tol = 0.25 * safe_rate.max(1.0);
+                let fwd_tol = 1.2 * safe_rate.max(1.0);
+
+                self.playback_rate = safe_rate;
+                if play_state_changed || mode_upgraded || delta < -back_tol || delta > fwd_tol {
+                    self.playback_position = safe_pos;
+                    self.last_update_mono = now_mono;
+                    self.last_monotonic_time = safe_pos;
+                    self.monotonic_track_id = merged.id.clone();
+                } else {
+                    self.playback_position = safe_pos;
+                    self.last_update_mono = now_mono;
+                    if delta.abs() > 0.35 * safe_rate.max(1.0) {
+                        self.last_monotonic_time = safe_pos;
+                    }
+                }
             }
         }
 
@@ -182,10 +269,6 @@ impl PlaybackEngine {
             if !is_playing {
                 self.transition_progress = 1.0;
             }
-        }
-        if track_changed {
-            self.track_changed_unix = now_unix;
-            self.last_sparkle_track_id = merged.id.clone();
         }
 
         self.current_track = Some(merged);
@@ -211,6 +294,11 @@ impl PlaybackEngine {
             self.current_track = None;
             self.is_playing = false;
             self.playback_position = 0.0;
+            self.playback_rate = 1.0;
+            self.capabilities = 0;
+            self.clock_mode = ClockMode::Exact;
+            self.lyrics_offset = 0.0;
+            self.seek_hold_until_mono = 0.0;
             self.last_monotonic_time = 0.0;
             self.monotonic_track_id.clear();
             self.last_rendered_text.clear();
@@ -222,22 +310,26 @@ impl PlaybackEngine {
         false
     }
 
+    /// True player playback position (used by timeline scrubber, elapsed/remaining, and previousTrack >3s rule).
     pub fn current_time(&mut self, now_mono: f64) -> f64 {
         let Some(ref track) = self.current_track else {
             self.last_monotonic_time = 0.0;
             return 0.0;
         };
         let raw = if self.is_playing {
-            self.playback_position + (now_mono - self.last_update_mono).max(0.0)
+            self.playback_position
+                + (now_mono - self.last_update_mono).max(0.0) * self.playback_rate
         } else {
             self.playback_position
         };
         let clamped = if raw.is_finite() { raw.max(0.0) } else { 0.0 };
+        let back_tol = 0.25 * self.playback_rate.max(1.0);
+        let fwd_tol = 1.2 * self.playback_rate.max(1.0);
 
         if self.monotonic_track_id != track.id
             || !self.is_playing
-            || clamped < (self.last_monotonic_time - 0.25)
-            || clamped > (self.last_monotonic_time + 1.2)
+            || clamped < (self.last_monotonic_time - back_tol)
+            || clamped > (self.last_monotonic_time + fwd_tol)
         {
             self.monotonic_track_id = track.id.clone();
             self.last_monotonic_time = clamped;
@@ -249,6 +341,11 @@ impl PlaybackEngine {
         self.last_monotonic_time
     }
 
+    /// Offset-adjusted timeline used strictly for lyrics highlighting (separates MV intro offset from real player time).
+    pub fn lyrics_time(&mut self, now_mono: f64) -> f64 {
+        (self.current_time(now_mono) + self.lyrics_offset).max(0.0)
+    }
+
     pub fn seek_local(&mut self, target_time: f64, now_mono: f64) {
         let t = if target_time.is_finite() {
             target_time.max(0.0)
@@ -258,6 +355,29 @@ impl PlaybackEngine {
         self.playback_position = t;
         self.last_update_mono = now_mono;
         self.last_monotonic_time = t;
+        self.seek_hold_target = t;
+        self.seek_hold_until_mono = now_mono + 1.5;
+    }
+
+    /// Re-anchors the local clock without activating seek-hold (for Approximate/Title-only sources).
+    pub fn reanchor_local(&mut self, target_time: f64, now_mono: f64) {
+        let t = if target_time.is_finite() {
+            target_time.max(0.0)
+        } else {
+            0.0
+        };
+        self.playback_position = t;
+        self.last_update_mono = now_mono;
+        self.last_monotonic_time = t;
+        self.seek_hold_until_mono = 0.0;
+    }
+
+    pub fn set_lyrics_offset(&mut self, offset_secs: f64) {
+        self.lyrics_offset = if offset_secs.is_finite() {
+            offset_secs.clamp(-120.0, 120.0)
+        } else {
+            0.0
+        };
     }
 
     pub fn resolve_hud_active_index(lines: &[LyricLine], time: f64, duration: f64) -> (i32, bool) {
@@ -303,7 +423,7 @@ impl PlaybackEngine {
         } else {
             0.016
         };
-        let time = self.current_time(now_mono);
+        let time = self.lyrics_time(now_mono);
         let track_id_matches = self
             .current_track
             .as_ref()
@@ -547,6 +667,9 @@ mod tests {
             10.0,
             true,
             "com.spotify.client".into(),
+            1.0,
+            3,
+            ClockMode::Exact,
             100.0,
             1000.0,
         );
@@ -559,13 +682,26 @@ mod tests {
             10.9,
             true,
             "com.spotify.client".into(),
+            1.0,
+            3,
+            ClockMode::Exact,
             101.0,
             1001.0,
         );
         assert!(pb.current_time(101.0) >= 11.0);
 
         // Real backward seek > 0.25s resyncs cleanly
-        pb.update_playback_state(tr, 4.0, true, "com.spotify.client".into(), 102.0, 1002.0);
+        pb.update_playback_state(
+            tr,
+            4.0,
+            true,
+            "com.spotify.client".into(),
+            1.0,
+            3,
+            ClockMode::Exact,
+            102.0,
+            1002.0,
+        );
         assert!((pb.current_time(102.0) - 4.0).abs() < 0.01);
     }
 
@@ -586,11 +722,13 @@ mod tests {
             5.0,
             false,
             "com.tidal.desktop".into(),
+            1.0,
+            3,
+            ClockMode::Exact,
             10.0,
             2000.0,
         );
         assert!(d1.artwork_url_changed);
-        // Second update with omitted artwork_url must NOT fire spurious artwork_url_changed
         let mut tr_no_url = tr;
         tr_no_url.artwork_url = "".into();
         let d2 = pb.update_playback_state(
@@ -598,6 +736,9 @@ mod tests {
             5.0,
             false,
             "com.tidal.desktop".into(),
+            1.0,
+            3,
+            ClockMode::Exact,
             11.0,
             2001.0,
         );
@@ -632,15 +773,131 @@ mod tests {
             duration: 200.0,
             source_id: "com.google.Chrome".into(),
         };
-        pb.update_playback_state(tr, 12.0, true, "com.google.Chrome".into(), 50.0, 5000.0);
-        // Stopped signal from a DIFFERENT app must NOT clear Chrome track
+        pb.update_playback_state(
+            tr,
+            12.0,
+            true,
+            "com.google.Chrome".into(),
+            1.0,
+            3,
+            ClockMode::Exact,
+            50.0,
+            5000.0,
+        );
         assert!(!pb.mark_stopped("com.tidal.desktop", 0, false));
         assert!(pb.current_track.is_some());
-        // NaN dt must not poison art_scale
-        let f = pb.step_menubar_frame(&[], f64::NAN, 50.1, 5000.1, false, false).unwrap();
+        let f = pb
+            .step_menubar_frame(&[], f64::NAN, 50.1, 5000.1, false, false)
+            .unwrap();
         assert!(f.art_scale.is_finite());
-        // Stopping active source with is_not_running clears immediately, and second call returns false
         assert!(pb.mark_stopped("com.google.Chrome", 2, true));
         assert!(!pb.mark_stopped("com.google.Chrome", 2, true));
+    }
+
+    #[test]
+    fn test_playback_rate_seek_hold_and_lyrics_offset() {
+        let mut pb = PlaybackEngine::new();
+        let tr = PlaybackTrack {
+            id: "yt:Quqw6lu2sOY".into(),
+            name: "Over".into(),
+            artist: "Lucky Daye".into(),
+            album: "".into(),
+            artwork_url: "".into(),
+            duration: 205.0,
+            source_id: "com.apple.Safari".into(),
+        };
+        // 1.5x speed playback
+        pb.update_playback_state(
+            tr.clone(),
+            20.0,
+            true,
+            "com.apple.Safari".into(),
+            1.5,
+            15,
+            ClockMode::Exact,
+            100.0,
+            1000.0,
+        );
+        assert!((pb.current_time(102.0) - 23.0).abs() < 0.01);
+
+        // Optimistic seek to 85.0 activates 1.5s seek-hold grace window
+        pb.seek_local(85.0, 102.0);
+        // Stale in-flight poll with old 23.0 must be ignored!
+        pb.update_playback_state(
+            tr.clone(),
+            23.0,
+            true,
+            "com.apple.Safari".into(),
+            1.5,
+            15,
+            ClockMode::Exact,
+            102.3,
+            1002.3,
+        );
+        assert!(pb.current_time(102.3) >= 85.0);
+
+        // Per-track lyrics offset separates player time from lyrics time
+        pb.set_lyrics_offset(-15.0);
+        let p_time = pb.current_time(102.3);
+        let l_time = pb.lyrics_time(102.3);
+        assert!((p_time - l_time - 15.0).abs() < 0.01);
+
+        // Switching to a different YouTube video ID of the same song triggers track_changed and resets offset
+        let mut tr_mv = tr;
+        tr_mv.id = "yt:DifferentMV".into();
+        let d = pb.update_playback_state(
+            tr_mv,
+            0.0,
+            true,
+            "com.apple.Safari".into(),
+            1.0,
+            15,
+            ClockMode::Exact,
+            105.0,
+            1005.0,
+        );
+        assert!(d.track_changed);
+        assert_eq!(pb.lyrics_offset, 0.0);
+    }
+
+    #[test]
+    fn test_approximate_clock_never_resets_and_reanchors() {
+        let mut pb = PlaybackEngine::new();
+        let tr = PlaybackTrack {
+            id: "yt:abc".into(),
+            name: "Macarena".into(),
+            artist: "Los Del Rio".into(),
+            album: "".into(),
+            artwork_url: "".into(),
+            duration: 0.0,
+            source_id: "com.apple.Safari".into(),
+        };
+        pb.update_playback_state(
+            tr.clone(),
+            0.0,
+            true,
+            "com.apple.Safari".into(),
+            1.0,
+            0,
+            ClockMode::Approximate,
+            10.0,
+            1000.0,
+        );
+        // After 10 seconds, a repeated poll sending position=0.0 must NOT rewind clock!
+        pb.update_playback_state(
+            tr,
+            0.0,
+            true,
+            "com.apple.Safari".into(),
+            1.0,
+            0,
+            ClockMode::Approximate,
+            20.0,
+            1010.0,
+        );
+        assert!((pb.current_time(20.0) - 10.0).abs() < 0.05);
+        // Re-anchor to active lyric line at 42.5s
+        pb.reanchor_local(42.5, 20.0);
+        assert!((pb.current_time(21.0) - 43.5).abs() < 0.05);
     }
 }
