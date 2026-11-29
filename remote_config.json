@@ -1,10 +1,10 @@
 {
-  "version": "3.0.4",
-  "build": 74,
+  "version": "3.0.5",
+  "build": 75,
   "release_date": "2026-11-29",
-  "release_notes": "Release v3.0.4 (Build 74) — Larger Album Artwork & Balanced Left-Column HUD Layout:\n• Larger Album Cover: Enlarged HUD artwork from 100×100pt to 124×124pt (+54% larger visual area) with crisp 2× Retina decoding (320px) and concentric corner alignment.\n• Lowered Timeline Scrubber: Repositioned the interactive timeline scrubber closer to the playback controls for cleaner vertical balance and a wider lyrics column.",
-  "download_url": "https://github.com/tum212/Lyrics-Menu-Bar/releases/download/v3.0.4/LyricsMenuBar-3.0.4.dmg",
-  "download_url_lite": "https://github.com/tum212/Lyrics-Menu-Bar/releases/download/v3.0.4/LyricsMenuBar-3.0.4.dmg",
+  "release_notes": "Release v3.0.5 (Build 75) — Apple-HIG Symmetric 1:2 HUD Grid & Concentric Geometry:\n• Uniform 14pt Outer Frame: Album art, lyrics stream, offset pill, top-right controls, and transport glyphs now share exact 14pt symmetry across all 4 edges with mathematically concentric corners (26pt panel − 14pt inset = 12pt squircle).\n• Single Flush Left Rail & 1:2 Split: 124×124pt album cover, title/artist, and timeline scrubber align pixel-for-pixel along x=14..138 with mirrored transport controls and an inset source badge that keeps the album cover silhouette pure.",
+  "download_url": "https://github.com/tum212/Lyrics-Menu-Bar/releases/download/v3.0.5/LyricsMenuBar-3.0.5.dmg",
+  "download_url_lite": "https://github.com/tum212/Lyrics-Menu-Bar/releases/download/v3.0.5/LyricsMenuBar-3.0.5.dmg",
   "mandatory": false,
   "lyrics_endpoints": {
     "lrclib_search": "https://lrclib.net/api/search",

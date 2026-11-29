@@ -500,7 +500,7 @@ private final class HUDTimelineScrubber: NSView {
         layer?.backgroundColor = NSColor.clear.cgColor
         layer?.masksToBounds = false
 
-        let railY: CGFloat = 15.0
+        let railY: CGFloat = 16.5
         trackLayer.anchorPoint = CGPoint(x: 0.0, y: 0.5)
         trackLayer.position = CGPoint(x: 0, y: railY)
         trackLayer.bounds = CGRect(x: 0, y: 0, width: bounds.width, height: 3.0)
@@ -536,19 +536,19 @@ private final class HUDTimelineScrubber: NSView {
         thumbLayer.opacity = 0.0
         layer?.addSublayer(thumbLayer)
 
-        elapsedLabel.frame = NSRect(x: 0, y: 0, width: 50, height: 11)
+        elapsedLabel.frame = NSRect(x: 0, y: 0, width: 48, height: 11)
         elapsedLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 9.0, weight: .medium)
         elapsedLabel.textColor = NSColor.white.withAlphaComponent(0.55)
         elapsedLabel.alignment = .left
         addSubview(elapsedLabel)
 
-        rightLabel.frame = NSRect(x: bounds.width - 50, y: 0, width: 50, height: 11)
+        rightLabel.frame = NSRect(x: bounds.width - 48, y: 0, width: 48, height: 11)
         rightLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 9.0, weight: .medium)
         rightLabel.textColor = NSColor.white.withAlphaComponent(0.55)
         rightLabel.alignment = .right
         addSubview(rightLabel)
 
-        statusPill.frame = NSRect(x: bounds.width - 72, y: -1, width: 72, height: 13)
+        statusPill.frame = NSRect(x: bounds.width - 70, y: -1, width: 70, height: 13)
         statusPill.isBordered = false
         statusPill.wantsLayer = true
         statusPill.layer?.cornerRadius = 7.0
@@ -686,7 +686,7 @@ private final class HUDTimelineScrubber: NSView {
         fillLayer.bounds = CGRect(x: 0, y: 0, width: fillW, height: railH)
         fillLayer.cornerRadius = railH / 2.0
         fillLayer.backgroundColor = ink.withAlphaComponent(isInteractiveSeekable ? (isDark ? 0.90 : 0.82) : 0.35).cgColor
-        thumbLayer.position = CGPoint(x: max(5, min(bounds.width - 5, fillW)), y: 15.0)
+        thumbLayer.position = CGPoint(x: max(5, min(bounds.width - 5, fillW)), y: 16.5)
         thumbLayer.backgroundColor = isDark ? NSColor.white.cgColor : NSColor(white: 0.12, alpha: 1.0).cgColor
 
         if isHovered && isInteractiveSeekable && !isDragging && hoverFraction >= 0 {
@@ -1346,30 +1346,34 @@ private final class HUDUpdateModalOverlay: NSView {
 
 @MainActor
 final class HUDContentView: NSView {
-    let lyricsView = HUDLyricsView(frame: NSRect(x: 168, y: 16, width: 294, height: 208))
+    // Apple-HIG 480x240 Symmetric Grid:
+    // • Uniform 14pt outer inset on all 4 edges (Top=14, Left=14, Right=14, Optical Bottom=14)
+    // • Exact 1:2 split: Left Zone 160pt (14 inset + 124 rail + 22 gutter) | Right Zone 320pt (306 lyrics + 14 inset)
+    // • Single flush vertical rail (x = 14...138, width = 124, center = 76) shared by Art, Title/Artist, Scrubber & mirrored Transport
+    // • Concentric corners: panel (26pt) - inset (14pt) = album art (12pt)
+    let lyricsView = HUDLyricsView(frame: NSRect(x: 160, y: 14, width: 306, height: 212))
 
-    // Left Column (Exact 240pt height: 14 top + 124 art + 6 + 30 info + 3 + 22 scrubber + 3 + 30 transport + 8 bottom)
-    // Shared visual centerline at x = 82; enlarged 124x124 album art (+54% area) with lowered timeline scrubber
-    private let artButton = ClickableAreaView(frame: NSRect(x: 20, y: 102, width: 124, height: 124))
+    private let artButton = ClickableAreaView(frame: NSRect(x: 14, y: 102, width: 124, height: 124))
     private let artContentLayer = CALayer()
     private let artImageLayer = CALayer()
     private let artPlaceholderLayer = CALayer()
     private let artPlaceholderGrad = CAGradientLayer()
     private let artSymbolLayer = CALayer()
-    private let sourceBadgeView = NSImageView(frame: NSRect(x: 126, y: 100, width: 22, height: 22))
+    // Inset cleanly 6pt inside bottom-right of album art so the 124x124 squircle silhouette stays unbroken
+    private let sourceBadgeView = NSImageView(frame: NSRect(x: 112, y: 108, width: 20, height: 20))
 
-    private let trackInfoButton = ClickableAreaView(frame: NSRect(x: 14, y: 66, width: 136, height: 30))
+    private let trackInfoButton = ClickableAreaView(frame: NSRect(x: 14, y: 66, width: 124, height: 28))
     private let titleLabel = NSTextField(labelWithString: "No Music Playing")
     private let artistLabel = NSTextField(labelWithString: "Open any music app")
 
-    private let scrubber = HUDTimelineScrubber(frame: NSRect(x: 18, y: 41, width: 128, height: 22))
+    private let scrubber = HUDTimelineScrubber(frame: NSRect(x: 14, y: 40, width: 124, height: 20))
 
-    private let prevBtn = TactileCircleButton(frame: NSRect(x: 35, y: 10, width: 26, height: 26), symbolName: "backward.fill", iconSize: 13)
-    private let playPauseBtn = TactileCircleButton(frame: NSRect(x: 67, y: 8, width: 30, height: 30), symbolName: "play.fill", iconSize: 16)
-    private let nextBtn = TactileCircleButton(frame: NSRect(x: 103, y: 10, width: 26, height: 26), symbolName: "forward.fill", iconSize: 13)
+    // Exact mirror symmetry around x = 76 (prev left inset = 10pt from 14, next right inset = 10pt from 138)
+    private let prevBtn = TactileCircleButton(frame: NSRect(x: 24, y: 10, width: 26, height: 26), symbolName: "backward.fill", iconSize: 13)
+    private let playPauseBtn = TactileCircleButton(frame: NSRect(x: 62, y: 9, width: 28, height: 28), symbolName: "play.fill", iconSize: 15)
+    private let nextBtn = TactileCircleButton(frame: NSRect(x: 102, y: 10, width: 26, height: 26), symbolName: "forward.fill", iconSize: 13)
 
-    // Auto-Fading Top-Right Controls: [Pin] [Settings] [Close]
-    // FadeablePassthroughView ensures invisible controls never intercept lyric clicks!
+    // Auto-Fading Top-Right Controls: [Pin] [Settings] [Close] — closeBtn top-right sits at exact (466, 226) = 14pt Top & Right
     private let topControlsContainer = FadeablePassthroughView(frame: NSRect(x: 366, y: 194, width: 106, height: 38))
     private let topControlsButtonsHost = NSView(frame: NSRect(x: 0, y: 0, width: 106, height: 38))
     private var topControlsGlassBatcher: NSView?
@@ -1378,14 +1382,14 @@ final class HUDContentView: NSView {
     private let settingsBtn = GlassIconCircleButton(frame: NSRect(x: 40, y: 6, width: 26, height: 26), symbolName: "ellipsis", pointSize: 12, weight: .bold)
     private let closeBtn = GlassIconCircleButton(frame: NSRect(x: 74, y: 6, width: 26, height: 26), symbolName: "chevron.up", pointSize: 10, weight: .bold)
 
-    // Quick Lyrics Offset Pill (Liquid Glass capsule on macOS 26+, frosted capsule on macOS 13–15)
-    private let offsetPill = AdaptiveGlassSurfaceView(frame: NSRect(x: 168, y: 202, width: 84, height: 20), cornerRadius: 10, darkTintAlpha: 0.34, usesClearGlass: true)
+    // Quick Lyrics Offset Pill — flush with lyrics left (160) & panel top horizon (226)
+    private let offsetPill = AdaptiveGlassSurfaceView(frame: NSRect(x: 160, y: 206, width: 84, height: 20), cornerRadius: 10, darkTintAlpha: 0.34, usesClearGlass: true)
     private let offsetMinusBtn = NSButton(frame: NSRect(x: 2, y: 0, width: 20, height: 20))
     private let offsetValueBtn = NSButton(frame: NSRect(x: 22, y: 0, width: 40, height: 20))
     private let offsetPlusBtn = NSButton(frame: NSRect(x: 62, y: 0, width: 20, height: 20))
 
-    // Non-Blocking Liquid Glass Micro-Toast
-    private let toastView = AdaptiveGlassSurfaceView(frame: NSRect(x: 215, y: 18, width: 210, height: 24), cornerRadius: 12, darkTintAlpha: 0.52, usesClearGlass: false)
+    // Non-Blocking Liquid Glass Micro-Toast — centered cleanly over right lyrics column
+    private let toastView = AdaptiveGlassSurfaceView(frame: NSRect(x: 208, y: 14, width: 210, height: 24), cornerRadius: 12, darkTintAlpha: 0.52, usesClearGlass: false)
     private let toastLabel = NSTextField(labelWithString: "")
     private var toastTimer: Timer?
     private var lastControlsFadeReschedule: CFTimeInterval = 0
@@ -1492,16 +1496,16 @@ final class HUDContentView: NSView {
         sourceBadgeView.isHidden = true
         addSubview(sourceBadgeView)
 
-        // Clickable Track Info
+        // Clickable Track Info (flush with 124pt album art edges)
         trackInfoButton.isOverlayBlocking = modalCheck
-        titleLabel.frame = NSRect(x: 0, y: 14, width: 136, height: 16)
+        titleLabel.frame = NSRect(x: 0, y: 13, width: 124, height: 15)
         titleLabel.alignment = .center
-        titleLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .bold)
+        titleLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
         titleLabel.textColor = .white
         titleLabel.lineBreakMode = .byTruncatingTail
         trackInfoButton.addSubview(titleLabel)
 
-        artistLabel.frame = NSRect(x: 0, y: 0, width: 136, height: 13)
+        artistLabel.frame = NSRect(x: 0, y: 0, width: 124, height: 13)
         artistLabel.alignment = .center
         artistLabel.font = NSFont.systemFont(ofSize: 10.5, weight: .medium)
         artistLabel.textColor = NSColor.white.withAlphaComponent(0.70)
@@ -2063,7 +2067,7 @@ final class HUDContentView: NSView {
         lastSourceBadgeID = bundleID
         if let appURL = NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID) {
             let icon = NSWorkspace.shared.icon(forFile: appURL.path)
-            icon.size = NSSize(width: 22, height: 22)
+            icon.size = NSSize(width: 20, height: 20)
             sourceBadgeView.image = icon
             sourceBadgeView.isHidden = false
         } else {

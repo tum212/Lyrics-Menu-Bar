@@ -457,7 +457,7 @@ public final class LyricsCoreEngine {
     }
 
     public var currentVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.0.4"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.0.5"
     }
     public var currentBuild: Int {
         Int(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "0") ?? 0

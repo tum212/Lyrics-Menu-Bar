@@ -85,7 +85,8 @@ public enum HUDDesignTokens {
     }
 
     public static var albumArtCornerRadius: CGFloat {
-        activeProfile == .macOS26LiquidGlass ? 14.0 : 10.0
+        // Exact concentric math: panelCornerRadius (26pt) - outerInset (14pt) = 12pt on macOS 26
+        activeProfile == .macOS26LiquidGlass ? 12.0 : 9.0
     }
 
     public static var modalCardCornerRadius: CGFloat {
