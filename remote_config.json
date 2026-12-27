@@ -1,10 +1,10 @@
 {
-  "version": "3.0.5",
-  "build": 75,
-  "release_date": "2026-11-29",
-  "release_notes": "Release v3.0.5 (Build 75) — Apple-HIG Symmetric 1:2 HUD Grid & Concentric Geometry:\n• Uniform 14pt Outer Frame: Album art, lyrics stream, offset pill, top-right controls, and transport glyphs now share exact 14pt symmetry across all 4 edges with mathematically concentric corners (26pt panel − 14pt inset = 12pt squircle).\n• Single Flush Left Rail & 1:2 Split: 124×124pt album cover, title/artist, and timeline scrubber align pixel-for-pixel along x=14..138 with mirrored transport controls and an inset source badge that keeps the album cover silhouette pure.",
-  "download_url": "https://github.com/tum212/Lyrics-Menu-Bar/releases/download/v3.0.5/LyricsMenuBar-3.0.5.dmg",
-  "download_url_lite": "https://github.com/tum212/Lyrics-Menu-Bar/releases/download/v3.0.5/LyricsMenuBar-3.0.5.dmg",
+  "version": "3.1.0",
+  "build": 76,
+  "release_date": "2026-12-27",
+  "release_notes": "Release v3.1.0 (Build 76) — YouTube Video Captions (CC) + Critical CoreAudio Crash Fix:\n• YouTube Video Captions (CC) in Menu Bar & HUD: Watch any YouTube video (reviews, talks, podcasts, tutorials, or songs) and view live synced Closed Captions (including Thai & English word-by-word srv3 timing, click-to-seek, copy line, and auto-matching your active YouTube CC language/auto-translate). Toggle anytime under Display & Lyrics → YouTube Video Captions (CC).\n• Fixed CoreAudio Route-Switch Crash (EXC_BREAKPOINT / SIGTRAP): Eliminated Swift 6 @MainActor executor assertion crash in AudioTapBridge when switching audio outputs (AirPods, Bluetooth, USB DAC, or wake from sleep) by strictly isolating all HAL DispatchQueue callbacks in nonisolated helpers.",
+  "download_url": "https://github.com/tum212/Lyrics-Menu-Bar/releases/download/v3.1.0/LyricsMenuBar-3.1.0.dmg",
+  "download_url_lite": "https://github.com/tum212/Lyrics-Menu-Bar/releases/download/v3.1.0/LyricsMenuBar-3.1.0.dmg",
   "mandatory": false,
   "lyrics_endpoints": {
     "lrclib_search": "https://lrclib.net/api/search",

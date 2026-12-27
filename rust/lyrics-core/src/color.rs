@@ -236,6 +236,7 @@ pub fn download_url_bytes(url: &str, timeout_secs: u64, user_agent: &str) -> Opt
         .get(url)
         .timeout(std::time::Duration::from_secs(secs))
         .set("User-Agent", user_agent)
+        .set("Accept-Encoding", "identity")
         .call()
         .ok()?;
     if resp.status() != 200 {

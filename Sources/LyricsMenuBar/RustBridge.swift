@@ -112,6 +112,13 @@ public struct TrackModel: Equatable, Sendable {
     public var playbackRate: Double
     /// False for general YouTube watch pages where spoken-word non-music filtering should apply
     public var isStrictMusicSource: Bool
+    /// Optional YouTube video ID & Closed Caption (CC) metadata for live video subtitle sync
+    public var youtubeVideoID: String?
+    public var youtubeCaptionURL: String?
+    public var youtubeCaptionLang: String?
+    public var youtubeCaptionsActive: Bool
+    public var youtubeIsNonMusicVideo: Bool
+    public var youtubeLiveCaptionText: String?
 
     public init(
         id: String,
@@ -127,7 +134,13 @@ public struct TrackModel: Equatable, Sendable {
         capabilities: PlayerCapabilities = .fullNative,
         clockMode: ClockMode = .exact,
         playbackRate: Double = 1.0,
-        isStrictMusicSource: Bool = true
+        isStrictMusicSource: Bool = true,
+        youtubeVideoID: String? = nil,
+        youtubeCaptionURL: String? = nil,
+        youtubeCaptionLang: String? = nil,
+        youtubeCaptionsActive: Bool = false,
+        youtubeIsNonMusicVideo: Bool = false,
+        youtubeLiveCaptionText: String? = nil
     ) {
         self.id = id
         self.name = name
@@ -143,6 +156,12 @@ public struct TrackModel: Equatable, Sendable {
         self.clockMode = clockMode
         self.playbackRate = playbackRate
         self.isStrictMusicSource = isStrictMusicSource
+        self.youtubeVideoID = youtubeVideoID
+        self.youtubeCaptionURL = youtubeCaptionURL
+        self.youtubeCaptionLang = youtubeCaptionLang
+        self.youtubeCaptionsActive = youtubeCaptionsActive
+        self.youtubeIsNonMusicVideo = youtubeIsNonMusicVideo
+        self.youtubeLiveCaptionText = youtubeLiveCaptionText
     }
 }
 
@@ -457,7 +476,7 @@ public final class LyricsCoreEngine {
     }
 
     public var currentVersion: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.0.5"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "3.1.0"
     }
     public var currentBuild: Int {
         Int(Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "0") ?? 0
@@ -477,6 +496,7 @@ public final class LyricsCoreEngine {
     private var artworkTask: Task<Void, Never>?
     private var inFlightArtworkKey: String?
     private var artworkIsAuthoritative: Bool = false
+    private var attemptedYouTubeCCForVideoID: String? = nil
     private let retryIntervals: [UInt64] = [300_000_000, 800_000_000, 1_500_000_000]
     private var isManualUpdateCheck = false
     private var downloadTransferID: UInt = 0
@@ -649,18 +669,25 @@ public final class LyricsCoreEngine {
         self.activeCapabilities = track.capabilities
         self.activeClockMode = track.clockMode
 
+        let prevTrack = self.currentTrack
         var updatedTrack = track
         updatedTrack.duration = safeDur
-        let hasNewEmbeddedArtwork = (updatedTrack.artworkData != nil && self.currentTrack?.artworkData == nil)
+        let hasNewEmbeddedArtwork = (updatedTrack.artworkData != nil && prevTrack?.artworkData == nil)
         if !delta.track_changed {
             if updatedTrack.artworkData == nil {
-                updatedTrack.artworkData = self.currentTrack?.artworkData
+                updatedTrack.artworkData = prevTrack?.artworkData
             }
             if updatedTrack.artworkURL == nil {
-                updatedTrack.artworkURL = self.currentTrack?.artworkURL
+                updatedTrack.artworkURL = prevTrack?.artworkURL
             }
-            if updatedTrack.duration <= 0, let prevDur = self.currentTrack?.duration, prevDur > 0 {
+            if updatedTrack.duration <= 0, let prevDur = prevTrack?.duration, prevDur > 0 {
                 updatedTrack.duration = prevDur
+            }
+            if updatedTrack.youtubeCaptionURL == nil {
+                updatedTrack.youtubeCaptionURL = prevTrack?.youtubeCaptionURL
+            }
+            if updatedTrack.youtubeCaptionLang == nil {
+                updatedTrack.youtubeCaptionLang = prevTrack?.youtubeCaptionLang
             }
         }
         self.currentTrack = updatedTrack
@@ -670,6 +697,12 @@ public final class LyricsCoreEngine {
             NotificationCenter.default.post(name: Self.playStateDidChangeNotification, object: self)
         }
 
+        let ytCaptionsChanged = !delta.track_changed
+            && updatedTrack.youtubeVideoID != nil
+            && (updatedTrack.youtubeCaptionsActive != (prevTrack?.youtubeCaptionsActive ?? false)
+                || updatedTrack.youtubeCaptionLang != prevTrack?.youtubeCaptionLang
+                || (updatedTrack.youtubeCaptionURL != nil && updatedTrack.youtubeCaptionURL != prevTrack?.youtubeCaptionURL))
+
         if delta.track_changed {
             // Restore saved per-track lyrics sync offset immediately
             let savedOffset = TrackCalibrationStore.shared.offset(for: updatedTrack)
@@ -678,6 +711,7 @@ public final class LyricsCoreEngine {
 
             self.inFlightArtworkKey = nil
             self.artworkIsAuthoritative = false
+            self.attemptedYouTubeCCForVideoID = nil
             if let cached = ArtworkCache.shared.findImage(for: updatedTrack) {
                 ArtworkCache.shared.storeImage(cached, for: updatedTrack)
                 self.artworkTask?.cancel()
@@ -693,10 +727,28 @@ public final class LyricsCoreEngine {
             self.fetchLyrics(for: updatedTrack)
             NotificationCenter.default.post(name: Self.lyricsOffsetDidChangeNotification, object: self)
             NotificationCenter.default.post(name: Self.trackDidChangeNotification, object: self)
-        } else if delta.artwork_url_changed || hasNewEmbeddedArtwork {
-            // Upgrade artwork whenever a new authoritative URL/embedded image/album arrives (even if a fallback was shown)
-            let shouldBypass = (delta.artwork_url_changed || hasNewEmbeddedArtwork || !self.artworkIsAuthoritative)
-            self.loadArtwork(for: updatedTrack, force: true, bypassCache: shouldBypass)
+        } else {
+            if delta.artwork_url_changed || hasNewEmbeddedArtwork {
+                // Upgrade artwork whenever a new authoritative URL/embedded image/album arrives (even if a fallback was shown)
+                let shouldBypass = (delta.artwork_url_changed || hasNewEmbeddedArtwork || !self.artworkIsAuthoritative)
+                self.loadArtwork(for: updatedTrack, force: true, bypassCache: shouldBypass)
+            }
+            if ytCaptionsChanged {
+                self.fetchLyrics(for: updatedTrack)
+            }
+        }
+
+        // Instant on-screen YouTube CC DOM fallback when timedtext HTTP isn't available yet (e.g. private/members videos)
+        if Self.isYouTubeCaptionsEnabled,
+           let liveCC = updatedTrack.youtubeLiveCaptionText,
+           !liveCC.isEmpty,
+           !self.isLyricsLoading,
+           self.lyrics.count <= 2 {
+            let nowT = self.currentTime()
+            liveCC.withCString { ccPtr in
+                lyrics_core_lyrics_set_live_caption(coreHandle, ccPtr, nowT)
+            }
+            self.syncLyricsFromRust()
         }
 
         if capsChanged {
@@ -720,6 +772,7 @@ public final class LyricsCoreEngine {
             self.artworkTask = nil
             self.inFlightArtworkKey = nil
             self.artworkIsAuthoritative = false
+            self.attemptedYouTubeCCForVideoID = nil
             self.artworkGeneration += 1
             self.artworkImage = nil
             self.artworkRevision += 1
@@ -746,7 +799,66 @@ public final class LyricsCoreEngine {
         }
     }
 
-    // MARK: - Lyrics Fetch via Rust
+    // MARK: - Lyrics & YouTube CC Fetch via Rust
+
+    public static var isYouTubeCaptionsEnabled: Bool {
+        if UserDefaults.standard.object(forKey: AppSettingKey.youtubeCaptionsEnabled) == nil {
+            return true
+        }
+        return UserDefaults.standard.bool(forKey: AppSettingKey.youtubeCaptionsEnabled)
+    }
+
+    public func refreshCurrentTrackLyricsOrCaptions() {
+        guard let track = currentTrack else { return }
+        attemptedYouTubeCCForVideoID = nil
+        lyrics_core_lyrics_clear(coreHandle)
+        fetchLyrics(for: track)
+    }
+
+    private func fetchYouTubeCaptionsDirectly(for track: TrackModel, videoID: String, allowMusicFallback: Bool) {
+        attemptedYouTubeCCForVideoID = videoID
+        let preferredLang = (track.youtubeCaptionLang?.isEmpty == false)
+            ? track.youtubeCaptionLang!
+            : (Locale.preferredLanguages.first?.split(separator: "-").first.map(String.init) ?? "th")
+        let capURL = track.youtubeCaptionURL ?? ""
+
+        let cacheHit = videoID.withCString { vidPtr in
+            capURL.withCString { urlPtr in
+                preferredLang.withCString { langPtr in
+                    track.name.withCString { tPtr in
+                        track.artist.withCString { aPtr in
+                            track.album.withCString { alPtr in
+                                lyrics_core_lyrics_fetch_youtube_captions(
+                                    coreHandle,
+                                    vidPtr,
+                                    urlPtr,
+                                    langPtr,
+                                    allowMusicFallback,
+                                    tPtr,
+                                    aPtr,
+                                    alPtr,
+                                    track.duration,
+                                    0,
+                                    onRustLyricsReady
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if cacheHit {
+            syncLyricsFromRust()
+        } else {
+            self.isLyricsLoading = lyrics_core_lyrics_is_loading(coreHandle)
+            self.lyricsStatus = LyricsStatusModel(rawValue: lyrics_core_lyrics_get_status(coreHandle)) ?? .loading
+            if self.isLyricsLoading {
+                self.lyrics = []
+                NotificationCenter.default.post(name: Self.lyricsDidChangeNotification, object: self)
+            }
+        }
+    }
 
     public func fetchLyrics(for track: TrackModel) {
         guard !track.name.isEmpty else {
@@ -754,6 +866,19 @@ public final class LyricsCoreEngine {
             self.isLyricsLoading = false
             self.lyricsStatus = .idle
             NotificationCenter.default.post(name: Self.lyricsDidChangeNotification, object: self)
+            return
+        }
+
+        // Priority 1: Non-music YouTube video OR user explicitly turned YouTube CC ON -> load YouTube CC immediately!
+        // (Music videos with CC OFF try studio LRCLIB lyrics first, then auto-fallback to YouTube CC in syncLyricsFromRust.)
+        if Self.isYouTubeCaptionsEnabled,
+           let vid = track.youtubeVideoID, !vid.isEmpty,
+           (track.youtubeIsNonMusicVideo || track.youtubeCaptionsActive) {
+            fetchYouTubeCaptionsDirectly(
+                for: track,
+                videoID: vid,
+                allowMusicFallback: !track.youtubeIsNonMusicVideo
+            )
             return
         }
 
@@ -798,6 +923,19 @@ public final class LyricsCoreEngine {
         } else {
             self.lyrics = []
         }
+
+        // Automatic YouTube CC fallback when LRCLIB had no lyrics or skipped a non-music video (also covers JS-OFF browsers!)
+        if !self.isLyricsLoading,
+           self.lyrics.isEmpty,
+           (self.lyricsStatus == .notFound || self.lyricsStatus == .skippedNonMusic),
+           Self.isYouTubeCaptionsEnabled,
+           let track = self.currentTrack,
+           let vid = track.youtubeVideoID, !vid.isEmpty,
+           self.attemptedYouTubeCCForVideoID != vid {
+            fetchYouTubeCaptionsDirectly(for: track, videoID: vid, allowMusicFallback: false)
+            return
+        }
+
         NotificationCenter.default.post(name: Self.lyricsDidChangeNotification, object: self)
     }
 

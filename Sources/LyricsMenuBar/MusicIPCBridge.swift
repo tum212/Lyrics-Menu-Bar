@@ -7,6 +7,8 @@ import os
 // MARK: - Cached YouTube / YouTube Music oEmbed Metadata Resolver (Uses Rust native-tls Pool)
 
 private struct YouTubeOEmbedInfo: Sendable {
+    let rawTitle: String
+    let rawAuthor: String
     let title: String
     let artist: String
     let artworkURL: String?
@@ -65,6 +67,8 @@ private final class YouTubeOEmbedResolver: @unchecked Sendable {
         }
 
         let info = YouTubeOEmbedInfo(
+            rawTitle: rawTitle.trimmingCharacters(in: .whitespacesAndNewlines),
+            rawAuthor: WebMusicDomainParser.cleanArtistDecorators(rawAuthor),
             title: resolvedTitle,
             artist: resolvedArtist,
             artworkURL: (thumb?.isEmpty == false) ? thumb : nil
@@ -529,6 +533,11 @@ private final class OSAScriptExecutor: @unchecked Sendable {
         let hasMediaElement: Bool
         let canSeek: Bool
         let nonMusicCategory: Bool
+        let ccActive: Bool
+        let hasCaptions: Bool
+        let captionURL: String
+        let captionLang: String
+        let liveCaptionText: String
     }
 
     /// Unified JS probe covering YouTube (#movie_player + ad/SPA/genre), YTM, Spotify Web, Apple Music (MusicKit + Shadow DOM), SoundCloud, TIDAL Web, Deezer.
@@ -582,6 +591,7 @@ private final class OSAScriptExecutor: @unchecked Sendable {
       var t=ms&&ms.title?ms.title:'', a=ms&&ms.artist?ms.artist:'', al=ms&&ms.album?ms.album:'';
       var art=ms&&ms.artwork?pickBestArtwork(ms.artwork):'';
       var p=-1, d=0, r=1, pa=true, mu=false, ad=false, lv=false, tr=false, hm=false, cs=false, nm=false;
+      var cco=false, hcc=false, ccu='', ccl='', cct='';
 
       if(host.indexOf('youtube.com')!==-1){
         var mp=document.getElementById('movie_player');
@@ -603,6 +613,48 @@ private final class OSAScriptExecutor: @unchecked Sendable {
               }
             }
           }
+          try{
+            var ccBtn=document.querySelector('.ytp-subtitles-button');
+            cco=!!(ccBtn && ccBtn.getAttribute('aria-pressed')==='true');
+            var activeTrk=typeof mp.getOption==='function'?mp.getOption('captions','track'):null;
+            if(activeTrk && activeTrk.languageCode){
+              ccl=String(activeTrk.languageCode);
+              if(activeTrk.translationLanguage && activeTrk.translationLanguage.languageCode){
+                ccl=String(activeTrk.translationLanguage.languageCode);
+              }
+            }
+            var pr=typeof mp.getPlayerResponse==='function'?mp.getPlayerResponse():null;
+            var cts=pr&&pr.captions&&pr.captions.playerCaptionsTracklistRenderer&&pr.captions.playerCaptionsTracklistRenderer.captionTracks;
+            if(cts&&cts.length){
+              hcc=true;
+              var chosen=null;
+              if(activeTrk && activeTrk.vssId){
+                for(var ci=0;ci<cts.length;ci++){if(cts[ci].vssId===activeTrk.vssId){chosen=cts[ci];break;}}
+              }
+              if(!chosen && activeTrk && activeTrk.languageCode){
+                for(var ci2=0;ci2<cts.length;ci2++){if(cts[ci2].languageCode===activeTrk.languageCode){chosen=cts[ci2];break;}}
+              }
+              if(!chosen) chosen=cts[0];
+              if(chosen && chosen.baseUrl){
+                ccu=String(chosen.baseUrl);
+                if(activeTrk && activeTrk.translationLanguage && activeTrk.translationLanguage.languageCode && ccu.indexOf('tlang=')===-1){
+                  ccu=ccu+'&tlang='+encodeURIComponent(String(activeTrk.translationLanguage.languageCode));
+                }
+                if(!ccl && chosen.languageCode) ccl=String(chosen.languageCode);
+              }
+            }
+            if(cco){
+              var segNodes=document.querySelectorAll('.ytp-caption-segment');
+              if(segNodes&&segNodes.length){
+                var parts=[];
+                for(var si=0;si<segNodes.length;si++){
+                  var stxt=String(segNodes[si].textContent||'').trim();
+                  if(stxt) parts.push(stxt);
+                }
+                cct=parts.join(' ');
+              }
+            }
+          }catch(e){}
         }
         if(host.indexOf('music.youtube.com')===-1){
           var gMeta=document.querySelector('meta[itemprop="genre"]');
@@ -664,7 +716,7 @@ private final class OSAScriptExecutor: @unchecked Sendable {
           pa=!!m.paused; mu=!!m.muted||m.volume===0; hm=true; cs=(isFinite(d)&&d>0);
         }
       }
-      return JSON.stringify({t:t,a:a,al:al,art:art,p:p,d:d,r:r,pa:pa,mu:mu,ad:ad,lv:lv,tr:tr,hm:hm,cs:cs,nm:nm});
+      return JSON.stringify({t:t,a:a,al:al,art:art,p:p,d:d,r:r,pa:pa,mu:mu,ad:ad,lv:lv,tr:tr,hm:hm,cs:cs,nm:nm,cco:cco,hcc:hcc,ccu:ccu,ccl:ccl,cct:cct});
     }catch(e){return '';}})()
     """
 
@@ -804,6 +856,10 @@ private final class OSAScriptExecutor: @unchecked Sendable {
         var observedJSBlocked = jsBlockedNow
         var probedAny = false
 
+        let ytCaptionsEnabled = (UserDefaults.standard.object(forKey: AppSettingKey.youtubeCaptionsEnabled) == nil)
+            ? true
+            : UserDefaults.standard.bool(forKey: AppSettingKey.youtubeCaptionsEnabled)
+
         let stickyMatchesThisBrowser = (stickyTab?.runningBundleID == runningBundleID)
         if !jsBlockedNow {
             // Prioritize sticky tab, dedicated music domains, then active tab (cap at 5 music tabs per poll)
@@ -829,9 +885,12 @@ private final class OSAScriptExecutor: @unchecked Sendable {
                     observedJSBlocked = true
                     break
                 }
-                // Filter out non-music YouTube categories BEFORE early-break & winner scoring so tab 2 music still wins!
+                // Filter out non-music YouTube categories ONLY when YouTube Captions (CC) are disabled or video has no CC
                 if jsState?.nonMusicCategory == true {
-                    continue
+                    let allowForCC = ytCaptionsEnabled && (jsState?.ccActive == true || jsState?.hasCaptions == true)
+                    if !allowForCC {
+                        continue
+                    }
                 }
                 // If tab has no title match and JS didn't produce a track title either, skip it
                 if tab.match == nil && (jsState == nil || jsState!.title.isEmpty) {
@@ -884,8 +943,9 @@ private final class OSAScriptExecutor: @unchecked Sendable {
             return nil
         }
 
-        // If YouTube DOM reports a non-music video category (e.g. Autos/Reviews/Podcasts), ignore cleanly
-        if js?.nonMusicCategory == true {
+        // If YouTube DOM reports a non-music video category (e.g. Tech/Reviews/Podcasts), allow when YouTube CC is enabled & available!
+        let isNonMusicWithCC = (js?.nonMusicCategory == true) && ytCaptionsEnabled && (js?.ccActive == true || js?.hasCaptions == true)
+        if js?.nonMusicCategory == true && !isNonMusicWithCC {
             return nil
         }
 
@@ -901,6 +961,8 @@ private final class OSAScriptExecutor: @unchecked Sendable {
         var caps: PlayerCapabilities = observedJSBlocked ? .approxBrowserNoJS : .approxWindowOnly
 
         let videoID = WebMusicDomainParser.extractYouTubeVideoID(from: tab.url)
+        let isStandardYouTube = tab.url.lowercased().contains("youtube.com/")
+            && !tab.url.lowercased().contains("music.youtube.com")
         // Guard against stale YouTube SPA mediaSession.artwork still pointing to the previous video's thumbnail
         var validJSArtwork = js?.artworkURL ?? ""
         if let vid = videoID, !validJSArtwork.isEmpty,
@@ -909,8 +971,14 @@ private final class OSAScriptExecutor: @unchecked Sendable {
         }
         let jsAlreadyComplete = (js.map { !$0.title.isEmpty && !$0.artist.isEmpty && !validJSArtwork.isEmpty } ?? false)
         if let videoID, !jsAlreadyComplete, let oembed = YouTubeOEmbedResolver.shared.resolveSync(videoID: videoID) {
-            if !oembed.title.isEmpty { finalTrack = oembed.title }
-            if !oembed.artist.isEmpty { finalArtist = oembed.artist }
+            if isNonMusicWithCC || (isStandardYouTube && ytCaptionsEnabled && js == nil) {
+                // Keep full video title & channel name for YouTube videos so "Title - Subtitle" isn't split into Artist/Track
+                if !oembed.rawTitle.isEmpty { finalTrack = oembed.rawTitle }
+                if !oembed.rawAuthor.isEmpty { finalArtist = oembed.rawAuthor }
+            } else {
+                if !oembed.title.isEmpty { finalTrack = oembed.title }
+                if !oembed.artist.isEmpty { finalArtist = oembed.artist }
+            }
             if let art = oembed.artworkURL { artworkURL = art }
         }
         if let videoID, artworkURL == nil && validJSArtwork.isEmpty {
@@ -918,7 +986,9 @@ private final class OSAScriptExecutor: @unchecked Sendable {
         }
 
         if let js {
-            if !js.title.isEmpty { finalTrack = WebMusicDomainParser.cleanTrackDecorators(js.title) }
+            if !js.title.isEmpty {
+                finalTrack = isNonMusicWithCC ? js.title.trimmingCharacters(in: .whitespacesAndNewlines) : WebMusicDomainParser.cleanTrackDecorators(js.title)
+            }
             if !js.artist.isEmpty { finalArtist = WebMusicDomainParser.cleanArtistDecorators(js.artist) }
             if !js.album.isEmpty { finalAlbum = js.album }
             if !validJSArtwork.isEmpty { artworkURL = validJSArtwork }
@@ -947,9 +1017,6 @@ private final class OSAScriptExecutor: @unchecked Sendable {
             trackID = "web:\(descriptor.id):\(finalTrack.lowercased())-\(finalArtist.lowercased())"
         }
 
-        let isStandardYouTube = tab.url.lowercased().contains("youtube.com/watch")
-            && !tab.url.lowercased().contains("music.youtube.com")
-
         let track = TrackModel(
             id: trackID,
             name: finalTrack,
@@ -963,7 +1030,13 @@ private final class OSAScriptExecutor: @unchecked Sendable {
             capabilities: caps,
             clockMode: clockMode,
             playbackRate: playbackRate,
-            isStrictMusicSource: !isStandardYouTube
+            isStrictMusicSource: !isStandardYouTube,
+            youtubeVideoID: videoID,
+            youtubeCaptionURL: (js?.captionURL.isEmpty == false) ? js?.captionURL : nil,
+            youtubeCaptionLang: (js?.captionLang.isEmpty == false) ? js?.captionLang : nil,
+            youtubeCaptionsActive: js?.ccActive ?? false,
+            youtubeIsNonMusicVideo: isNonMusicWithCC,
+            youtubeLiveCaptionText: (js?.liveCaptionText.isEmpty == false) ? js?.liveCaptionText : nil
         )
         let handle = BrowserTabHandle(
             canonicalBundleID: descriptor.id,
@@ -1066,7 +1139,12 @@ private final class OSAScriptExecutor: @unchecked Sendable {
             isTransitioning: (dict["tr"] as? Bool) ?? false,
             hasMediaElement: (dict["hm"] as? Bool) ?? false,
             canSeek: (dict["cs"] as? Bool) ?? false,
-            nonMusicCategory: (dict["nm"] as? Bool) ?? false
+            nonMusicCategory: (dict["nm"] as? Bool) ?? false,
+            ccActive: (dict["cco"] as? Bool) ?? false,
+            hasCaptions: (dict["hcc"] as? Bool) ?? false,
+            captionURL: dict["ccu"] as? String ?? "",
+            captionLang: dict["ccl"] as? String ?? "",
+            liveCaptionText: dict["cct"] as? String ?? ""
         ), false)
     }
 

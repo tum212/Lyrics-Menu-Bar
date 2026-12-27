@@ -507,7 +507,13 @@ public final class AudioTapBridge: NSObject, @unchecked Sendable {
         }
         observers.append(obs2)
 
-        // Rebuild tap cleanly on AirPods / Bluetooth / USB DAC default-output route switch
+        // Register HAL route-change listener from a strictly `nonisolated` context
+        // (prevents Swift 6 @MainActor executor assertion crash on `com.lyricsmenubar.audiotap.hal`!)
+        installDefaultOutputRouteListener()
+    }
+
+    /// Strictly `nonisolated` so neither `routeBlock` nor its `DispatchWorkItem` inherits `@MainActor` isolation.
+    private nonisolated func installDefaultOutputRouteListener() {
         var defOutAddr = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDefaultOutputDevice,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -587,14 +593,33 @@ public final class AudioTapBridge: NSObject, @unchecked Sendable {
         }
     }
 
-    // MARK: - Public Lifecycle API (MainActor)
+    // MARK: - Public Lifecycle API (MainActor -> Nonisolated HAL Queue Handoff)
 
     @MainActor
     public func retarget(bundleID: String) {
         guard !bundleID.isEmpty else { return }
         if bundleID == currentTargetBundleID && isRunning { return }
         currentTargetBundleID = bundleID
-        let shouldBeRunning = isRunning
+        enqueueHALRetarget(bundleID: bundleID, shouldBeRunning: isRunning)
+    }
+
+    @MainActor
+    public func start() {
+        guard AppCapabilities.supportsAudioTap else { return }
+        guard UserDefaults.standard.bool(forKey: AppSettingKey.audioFeaturesEnabled) else { return }
+
+        let target = resolvePreferredBundleIDOnMain()
+        currentTargetBundleID = target
+        enqueueHALStart(target: target)
+    }
+
+    @MainActor
+    public func stop() {
+        self.isRunning = false
+        enqueueHALStop()
+    }
+
+    private nonisolated func enqueueHALRetarget(bundleID: String, shouldBeRunning: Bool) {
         halQueue.async { [weak self] in
             guard let self else { return }
             self.desiredBundleID = bundleID
@@ -609,14 +634,7 @@ public final class AudioTapBridge: NSObject, @unchecked Sendable {
         }
     }
 
-    @MainActor
-    public func start() {
-        guard AppCapabilities.supportsAudioTap else { return }
-        guard UserDefaults.standard.bool(forKey: AppSettingKey.audioFeaturesEnabled) else { return }
-
-        let target = resolvePreferredBundleIDOnMain()
-        currentTargetBundleID = target
-
+    private nonisolated func enqueueHALStart(target: String) {
         halQueue.async { [weak self] in
             guard let self else { return }
             self.desiredRunning = true
@@ -632,9 +650,7 @@ public final class AudioTapBridge: NSObject, @unchecked Sendable {
         }
     }
 
-    @MainActor
-    public func stop() {
-        self.isRunning = false
+    private nonisolated func enqueueHALStop() {
         halQueue.async { [weak self] in
             guard let self else { return }
             self.desiredRunning = false
@@ -643,6 +659,15 @@ public final class AudioTapBridge: NSObject, @unchecked Sendable {
             self.retryWorkItem = nil
             self.retryAttempt = 0
             self.teardownHALResources()
+        }
+    }
+
+    private nonisolated func confirmHALRunning(expectedGen: UInt64) {
+        halQueue.async { [weak self] in
+            guard let self, self.generation == expectedGen, self.desiredRunning else { return }
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated { self?.isRunning = true }
+            }
         }
     }
 
@@ -914,15 +939,7 @@ public final class AudioTapBridge: NSObject, @unchecked Sendable {
             self.retryAttempt = 0
             let capturedGen = expectedGen
             DispatchQueue.main.async { [weak self] in
-                MainActor.assumeIsolated {
-                    guard let self else { return }
-                    self.halQueue.async { [weak self] in
-                        guard let self, self.generation == capturedGen, self.desiredRunning else { return }
-                        DispatchQueue.main.async {
-                            MainActor.assumeIsolated { self.isRunning = true }
-                        }
-                    }
-                }
+                self?.confirmHALRunning(expectedGen: capturedGen)
             }
         } else {
             teardownHALResources()

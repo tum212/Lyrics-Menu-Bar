@@ -1731,6 +1731,745 @@ impl LyricsEngine {
 
         false
     }
+
+    /// Injects a single live on-screen YouTube CC caption segment (instant fallback when timedtext HTTP is blocked).
+    pub fn set_live_caption(&self, text: &str, current_time: f64) {
+        let cleaned = normalize_caption_text(text);
+        if cleaned.is_empty() {
+            return;
+        }
+        let safe_t = if current_time.is_finite() && current_time >= 0.0 {
+            current_time
+        } else {
+            0.0
+        };
+        let _commit = self.commit_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut lines_guard = self.current_lines.lock().unwrap_or_else(|e| e.into_inner());
+        // Never overwrite a full multi-line timedtext transcript with a single DOM snippet
+        if lines_guard.len() > 2 && self.get_status() == LyricsStatus::Synced {
+            return;
+        }
+        if lines_guard.first().is_some_and(|l| l.text == cleaned) {
+            return;
+        }
+        let line = LyricLine {
+            id: next_uid(),
+            time: (safe_t - 0.15).max(0.0),
+            end_time: safe_t + 6.0,
+            text: cleaned,
+            words: Vec::new(),
+            is_background_vocal: false,
+        };
+        let computed = compute_word_timings(vec![line], safe_t + 6.0);
+        *lines_guard = Arc::new(computed);
+        self.set_status(LyricsStatus::Synced);
+        self.is_loading.store(false, Ordering::Release);
+    }
+
+    /// Fetches synced YouTube Closed Captions (CC) for any video ID (`srv3` word-level / `srv1` XML / `json3`).
+    /// Uses browser-provided `caption_url` first, then resilient multi-client InnerTube (IOS -> ANDROID -> WEB_EMBEDDED).
+    #[allow(clippy::too_many_arguments)]
+    pub fn fetch_youtube_captions(
+        self: &Arc<Self>,
+        video_id: &str,
+        caption_url: &str,
+        preferred_lang: &str,
+        fallback_to_music_lyrics: bool,
+        track: &str,
+        artist: &str,
+        album: &str,
+        duration: f64,
+        ctx: usize,
+        callback: Option<LyricsReadyCallback>,
+    ) -> bool {
+        let vid = video_id.trim().to_string();
+        if vid.is_empty() {
+            if fallback_to_music_lyrics {
+                return self.fetch_lyrics(track, artist, album, duration, false, ctx, callback);
+            }
+            self.clear();
+            return true;
+        }
+
+        let plang = preferred_lang.trim().to_lowercase();
+        let curl = caption_url.trim().to_string();
+        let query_key = format!("ytcc|{}|{}|{}", vid, plang, if curl.is_empty() { "auto" } else { "url" });
+
+        {
+            let lq = self.last_query.lock().unwrap_or_else(|e| e.into_inner());
+            let has_lines = !self.current_lines.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+            if *lq == query_key && (has_lines || self.is_loading.load(Ordering::Acquire)) {
+                return true;
+            }
+        }
+
+        let cached_opt = {
+            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            cache.get(&query_key)
+        };
+        if let Some(entry) = cached_opt {
+            let _commit = self.commit_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = self.request_id.fetch_add(1, Ordering::AcqRel);
+            *self.last_query.lock().unwrap_or_else(|e| e.into_inner()) = query_key;
+            *self.current_lines.lock().unwrap_or_else(|e| e.into_inner()) = entry.lines;
+            self.set_status(entry.status);
+            self.is_loading.store(false, Ordering::Release);
+            return true;
+        }
+
+        let my_id = self.request_id.fetch_add(1, Ordering::AcqRel) + 1;
+        {
+            let _commit = self.commit_lock.lock().unwrap_or_else(|e| e.into_inner());
+            *self.last_query.lock().unwrap_or_else(|e| e.into_inner()) = query_key.clone();
+            *self.current_lines.lock().unwrap_or_else(|e| e.into_inner()) = Arc::new(Vec::new());
+            self.set_status(LyricsStatus::Loading);
+            self.is_loading.store(true, Ordering::Release);
+        }
+
+        if self.active_fetches.load(Ordering::Acquire) >= 6 {
+            self.is_loading.store(false, Ordering::Release);
+            self.set_status(LyricsStatus::NotFound);
+            self.last_query.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            return true;
+        }
+        self.active_fetches.fetch_add(1, Ordering::AcqRel);
+
+        let engine = Arc::clone(self);
+        let t_owned = track.to_string();
+        let a_owned = artist.to_string();
+        let al_owned = album.to_string();
+
+        let spawn_res = thread::Builder::new()
+            .name("lyrics-yt-captions".into())
+            .spawn(move || {
+                let _guard = LoadingGuard {
+                    engine: Arc::clone(&engine),
+                    my_id,
+                };
+
+                let lines = fetch_youtube_captions_waterfall(&vid, &curl, &plang, duration);
+
+                if !lines.is_empty() {
+                    let arc_lines = Arc::new(lines);
+                    let committed = {
+                        let _commit = engine.commit_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        engine
+                            .cache
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(
+                                query_key,
+                                CachedLyricsEntry {
+                                    status: LyricsStatus::Synced,
+                                    lines: arc_lines.clone(),
+                                },
+                            );
+                        if engine.request_id.load(Ordering::Acquire) == my_id {
+                            *engine
+                                .current_lines
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner()) = arc_lines;
+                            engine.set_status(LyricsStatus::Synced);
+                            engine.is_loading.store(false, Ordering::Release);
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if committed {
+                        if let Some(cb) = callback {
+                            cb(ctx, my_id);
+                        }
+                    }
+                    return;
+                }
+
+                // If captions were unavailable on a music video, transparently fall back to music lyrics!
+                if fallback_to_music_lyrics && engine.request_id.load(Ordering::Acquire) == my_id {
+                    let mut lq = engine.last_query.lock().unwrap_or_else(|e| e.into_inner());
+                    if *lq == query_key {
+                        lq.clear();
+                    }
+                    drop(lq);
+                    let hit = engine.fetch_lyrics(
+                        &t_owned,
+                        &a_owned,
+                        &al_owned,
+                        duration,
+                        false,
+                        ctx,
+                        callback,
+                    );
+                    if hit {
+                        if let Some(cb) = callback {
+                            cb(ctx, my_id);
+                        }
+                    }
+                    return;
+                }
+
+                let committed = {
+                    let _commit = engine.commit_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    if engine.request_id.load(Ordering::Acquire) == my_id {
+                        let mut lq = engine.last_query.lock().unwrap_or_else(|e| e.into_inner());
+                        if *lq == query_key {
+                            lq.clear();
+                        }
+                        *engine
+                            .current_lines
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner()) = Arc::new(Vec::new());
+                        engine.set_status(LyricsStatus::NotFound);
+                        engine.is_loading.store(false, Ordering::Release);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if committed {
+                    if let Some(cb) = callback {
+                        cb(ctx, my_id);
+                    }
+                }
+            });
+
+        if spawn_res.is_err() {
+            self.active_fetches.fetch_sub(1, Ordering::AcqRel);
+            self.is_loading.store(false, Ordering::Release);
+            self.set_status(LyricsStatus::NotFound);
+            self.last_query.lock().unwrap_or_else(|e| e.into_inner()).clear();
+            if let Some(cb) = callback {
+                cb(ctx, my_id);
+            }
+        }
+
+        false
+    }
+}
+
+// MARK: - YouTube Closed Captions (CC) Multi-Client Fetcher & TimedText Parser (srv3 / srv1 / json3)
+
+#[derive(Debug, Clone, Deserialize)]
+struct YTInnerTubePlayerResp {
+    captions: Option<YTCaptionsContainer>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct YTCaptionsContainer {
+    #[serde(rename = "playerCaptionsTracklistRenderer")]
+    renderer: Option<YTCaptionsTracklist>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct YTCaptionsTracklist {
+    #[serde(rename = "captionTracks")]
+    caption_tracks: Option<Vec<YTCaptionTrack>>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct YTCaptionTrack {
+    #[serde(rename = "baseUrl")]
+    base_url: Option<String>,
+    #[serde(rename = "languageCode")]
+    language_code: Option<String>,
+    kind: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct YTJson3Root {
+    events: Option<Vec<YTJson3Event>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct YTJson3Event {
+    #[serde(rename = "tStartMs")]
+    t_start_ms: Option<i64>,
+    #[serde(rename = "dDurationMs")]
+    d_duration_ms: Option<i64>,
+    segs: Option<Vec<YTJson3Seg>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct YTJson3Seg {
+    utf8: Option<String>,
+    #[serde(rename = "tOffsetMs")]
+    t_offset_ms: Option<i64>,
+}
+
+fn decode_caption_entities(raw: &str) -> String {
+    let mut s = raw.to_string();
+    // YouTube XML sometimes double-encodes entities (e.g., &amp;#39;)
+    for _ in 0..2 {
+        if !s.contains('&') {
+            break;
+        }
+        let next = decode_xml_entities(&s)
+            .replace("&nbsp;", " ")
+            .replace("&#160;", " ")
+            .replace("&#34;", "\"")
+            .replace("&#38;", "&")
+            .replace("&#60;", "<")
+            .replace("&#62;", ">")
+            .replace("&#10;", " ");
+        if next == s {
+            break;
+        }
+        s = next;
+    }
+    s
+}
+
+fn normalize_caption_text(raw: &str) -> String {
+    let no_tags = html_tag_regex().replace_all(raw, "");
+    let decoded = decode_caption_entities(&no_tags);
+    let mut out = String::with_capacity(decoded.len());
+    let mut prev_space = true;
+    for ch in decoded.chars() {
+        if ch.is_whitespace() || ch == '\u{200B}' {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    out.trim().to_string()
+}
+
+fn yt_srv1_text_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"(?s)<text\b([^>]*)>(.*?)</text>"#).unwrap())
+}
+
+fn yt_srv3_s_tag_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"(?s)<s\b([^>]*)>(.*?)</s>"#).unwrap())
+}
+
+fn finalize_caption_lines(mut lines: Vec<LyricLine>, total_duration: f64) -> Vec<LyricLine> {
+    if lines.is_empty() {
+        return lines;
+    }
+    lines.sort_by(|a, b| {
+        a.time
+            .partial_cmp(&b.time)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    // Deduplicate identical consecutive lines at near-identical timestamps
+    let mut deduped: Vec<LyricLine> = Vec::with_capacity(lines.len());
+    for line in lines {
+        if let Some(prev) = deduped.last_mut() {
+            if prev.text == line.text && (line.time - prev.time).abs() < 0.6 {
+                prev.end_time = prev.end_time.max(line.end_time);
+                continue;
+            }
+        }
+        deduped.push(line);
+    }
+
+    // Clamp overlapping rolling-ASR end times cleanly so HUD/Menu Bar switch crisply to the active line
+    let len = deduped.len();
+    for i in 0..len {
+        let next_start = if i + 1 < len {
+            Some(deduped[i + 1].time)
+        } else {
+            None
+        };
+        let line = &mut deduped[i];
+        if let Some(ns) = next_start {
+            if ns > line.time + 0.05 && line.end_time > ns {
+                line.end_time = ns;
+            }
+        }
+        if line.end_time <= line.time + 0.05 {
+            line.end_time = next_start
+                .filter(|&ns| ns > line.time + 0.1)
+                .unwrap_or(line.time + 2.5);
+        }
+        for w in &mut line.words {
+            w.start_time = w.start_time.clamp(line.time, line.end_time);
+            w.end_time = w.end_time.clamp(w.start_time, line.end_time);
+        }
+    }
+
+    compute_word_timings(deduped, total_duration)
+}
+
+/// Parses YouTube TimedText in `json3`, `srv3` XML (`<p t="ms" d="ms"><s t="off">...</s></p>`),
+/// or classic `srv1` XML (`<text start="s" dur="s">...</text>`).
+pub fn parse_youtube_timedtext(raw: &str, total_duration: f64) -> Vec<LyricLine> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+
+    // 1. JSON3 format
+    if trimmed.starts_with('{') {
+        if let Ok(root) = serde_json::from_str::<YTJson3Root>(trimmed) {
+            if let Some(events) = root.events {
+                let mut lines: Vec<LyricLine> = Vec::new();
+                for ev in events {
+                    let Some(start_ms) = ev.t_start_ms else {
+                        continue;
+                    };
+                    if start_ms < 0 {
+                        continue;
+                    }
+                    let Some(segs) = ev.segs else {
+                        continue;
+                    };
+                    let start_sec = (start_ms as f64) / 1000.0;
+                    let dur_sec = ev
+                        .d_duration_ms
+                        .map(|d| (d.max(200) as f64) / 1000.0)
+                        .unwrap_or(2.5);
+                    let end_sec = start_sec + dur_sec;
+
+                    let mut raw_words: Vec<(String, f64)> = Vec::new();
+                    let mut combined = String::new();
+                    for seg in segs {
+                        let Some(u) = seg.utf8 else { continue };
+                        let piece = decode_caption_entities(&u).replace('\n', " ");
+                        let trimmed_piece = piece.trim();
+                        if trimmed_piece.is_empty() {
+                            if piece.contains(' ') && !combined.ends_with(' ') && !combined.is_empty() {
+                                combined.push(' ');
+                            }
+                            continue;
+                        }
+                        if !combined.is_empty()
+                            && !combined.ends_with(' ')
+                            && (piece.starts_with(' ')
+                                || (combined.chars().last().is_some_and(|c| c.is_ascii_alphanumeric())
+                                    && trimmed_piece.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())))
+                        {
+                            combined.push(' ');
+                        }
+                        combined.push_str(trimmed_piece);
+                        let w_start = start_sec + (seg.t_offset_ms.unwrap_or(0).max(0) as f64) / 1000.0;
+                        raw_words.push((trimmed_piece.to_string(), w_start));
+                    }
+
+                    let clean_line = normalize_caption_text(&combined);
+                    if clean_line.is_empty() {
+                        continue;
+                    }
+                    let words: Vec<LyricWord> = if raw_words.len() >= 2 {
+                        raw_words
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, (wtxt, wt))| {
+                                let wend = if idx + 1 < raw_words.len() {
+                                    raw_words[idx + 1].1.max(*wt + 0.06)
+                                } else {
+                                    end_sec.max(*wt + 0.15)
+                                };
+                                LyricWord {
+                                    id: next_uid(),
+                                    text: wtxt.clone(),
+                                    start_time: *wt,
+                                    end_time: wend.min(end_sec),
+                                    index: idx,
+                                }
+                            })
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+
+                    lines.push(LyricLine {
+                        id: next_uid(),
+                        time: start_sec,
+                        end_time: end_sec,
+                        text: clean_line,
+                        words,
+                        is_background_vocal: false,
+                    });
+                }
+                if !lines.is_empty() {
+                    return finalize_caption_lines(lines, total_duration);
+                }
+            }
+        }
+    }
+
+    // 2. SRV3 XML (<timedtext format="3"> with <p t="ms" d="ms"> and optional <s t="off">word</s>)
+    if trimmed.contains("<p ") || trimmed.contains("<p\t") {
+        let mut lines: Vec<LyricLine> = Vec::new();
+        for cap in ttml_p_tag_regex().captures_iter(trimmed) {
+            let attrs = cap.get(1).map(|m| m.as_str()).unwrap_or("");
+            let body = cap.get(2).map(|m| m.as_str()).unwrap_or("");
+            let Some(t_str) = extract_xml_attr(attrs, "t") else {
+                continue;
+            };
+            let Ok(start_ms) = t_str.trim().parse::<f64>() else {
+                continue;
+            };
+            if !start_ms.is_finite() || start_ms < 0.0 {
+                continue;
+            }
+            let start_sec = start_ms / 1000.0;
+            let dur_sec = extract_xml_attr(attrs, "d")
+                .and_then(|d| d.trim().parse::<f64>().ok())
+                .filter(|d| d.is_finite() && *d > 0.0)
+                .map(|d| d / 1000.0)
+                .unwrap_or(2.5);
+            let end_sec = start_sec + dur_sec;
+
+            let mut raw_words: Vec<(String, f64)> = Vec::new();
+            let mut combined = String::new();
+            for scap in yt_srv3_s_tag_regex().captures_iter(body) {
+                let sattrs = scap.get(1).map(|m| m.as_str()).unwrap_or("");
+                let sbody = scap.get(2).map(|m| m.as_str()).unwrap_or("");
+                let decoded = decode_caption_entities(sbody).replace('\n', " ");
+                let piece = decoded.trim();
+                if piece.is_empty() {
+                    if decoded.contains(' ') && !combined.ends_with(' ') && !combined.is_empty() {
+                        combined.push(' ');
+                    }
+                    continue;
+                }
+                let off_ms = extract_xml_attr(sattrs, "t")
+                    .and_then(|v| v.trim().parse::<f64>().ok())
+                    .filter(|v| v.is_finite() && *v >= 0.0)
+                    .unwrap_or(0.0);
+                if !combined.is_empty()
+                    && !combined.ends_with(' ')
+                    && (decoded.starts_with(' ')
+                        || (combined.chars().last().is_some_and(|c| c.is_ascii_alphanumeric())
+                            && piece.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())))
+                {
+                    combined.push(' ');
+                }
+                combined.push_str(piece);
+                raw_words.push((piece.to_string(), start_sec + off_ms / 1000.0));
+            }
+
+            let line_text = if combined.trim().is_empty() {
+                normalize_caption_text(body)
+            } else {
+                normalize_caption_text(&combined)
+            };
+            if line_text.is_empty() {
+                continue;
+            }
+
+            let words: Vec<LyricWord> = if raw_words.len() >= 2 {
+                raw_words
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, (wtxt, wt))| {
+                        let wend = if idx + 1 < raw_words.len() {
+                            raw_words[idx + 1].1.max(*wt + 0.05)
+                        } else {
+                            end_sec.max(*wt + 0.12)
+                        };
+                        LyricWord {
+                            id: next_uid(),
+                            text: wtxt.clone(),
+                            start_time: *wt,
+                            end_time: wend.min(end_sec),
+                            index: idx,
+                        }
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
+
+            lines.push(LyricLine {
+                id: next_uid(),
+                time: start_sec,
+                end_time: end_sec,
+                text: line_text,
+                words,
+                is_background_vocal: false,
+            });
+        }
+        if !lines.is_empty() {
+            return finalize_caption_lines(lines, total_duration);
+        }
+    }
+
+    // 3. Classic SRV1 XML (<transcript><text start="0.24" dur="5.96">...</text></transcript>)
+    let mut lines: Vec<LyricLine> = Vec::new();
+    for cap in yt_srv1_text_regex().captures_iter(trimmed) {
+        let attrs = cap.get(1).map(|m| m.as_str()).unwrap_or("");
+        let body = cap.get(2).map(|m| m.as_str()).unwrap_or("");
+        let Some(start_sec) = extract_xml_attr(attrs, "start")
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+        else {
+            continue;
+        };
+        let dur_sec = extract_xml_attr(attrs, "dur")
+            .and_then(|s| s.trim().parse::<f64>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(2.5);
+        let text = normalize_caption_text(body);
+        if text.is_empty() {
+            continue;
+        }
+        lines.push(LyricLine {
+            id: next_uid(),
+            time: start_sec,
+            end_time: start_sec + dur_sec,
+            text,
+            words: Vec::new(),
+            is_background_vocal: false,
+        });
+    }
+    finalize_caption_lines(lines, total_duration)
+}
+
+fn select_best_yt_caption_track<'a>(
+    tracks: &'a [YTCaptionTrack],
+    preferred_lang: &str,
+) -> Option<&'a YTCaptionTrack> {
+    let pref = preferred_lang.trim().to_lowercase();
+    let pref_base = pref.split('-').next().unwrap_or("");
+
+    tracks
+        .iter()
+        .filter(|t| t.base_url.as_deref().is_some_and(|u| !u.is_empty()))
+        .max_by_key(|t| {
+            let lang = t.language_code.as_deref().unwrap_or("").to_lowercase();
+            let lang_base = lang.split('-').next().unwrap_or("");
+            let is_manual = t.kind.as_deref() != Some("asr");
+            let mut s: i32 = if is_manual { 15 } else { 0 };
+            if !pref.is_empty() {
+                if lang == pref {
+                    s += 120;
+                } else if !pref_base.is_empty() && lang_base == pref_base {
+                    s += 95;
+                }
+            }
+            if lang == "th" || lang_base == "th" {
+                s += 40;
+            } else if lang == "en" || lang_base == "en" {
+                s += 30;
+            }
+            s
+        })
+}
+
+fn download_caption_url(base_url: &str, ua: &str, duration: f64) -> Vec<LyricLine> {
+    let has_fmt = base_url.contains("fmt=");
+    let candidates: Vec<String> = if has_fmt {
+        vec![base_url.to_string()]
+    } else {
+        let sep = if base_url.contains('?') { '&' } else { '?' };
+        vec![
+            format!("{base_url}{sep}fmt=srv3"),
+            base_url.to_string(),
+        ]
+    };
+
+    for url in candidates {
+        if let Some(bytes) = crate::color::download_url_bytes(&url, 6, ua) {
+            let text = decode_bytes(&bytes);
+            let parsed = parse_youtube_timedtext(&text, duration);
+            if !parsed.is_empty() {
+                return parsed;
+            }
+        }
+    }
+    Vec::new()
+}
+
+fn query_innertube_caption_tracks(
+    video_id: &str,
+    client_name: &str,
+    client_version: &str,
+    extra_fields: &str,
+    ua: &str,
+) -> Vec<YTCaptionTrack> {
+    let body = format!(
+        r#"{{"context":{{"client":{{"clientName":"{client_name}","clientVersion":"{client_version}","hl":"th","gl":"TH"{extra_fields}}}}},"videoId":"{video_id}"}}"#
+    );
+    let Ok(resp) = crate::shared_https_agent()
+        .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+        .timeout(Duration::from_secs(7))
+        .set("Content-Type", "application/json")
+        .set("Accept-Encoding", "identity")
+        .set("User-Agent", ua)
+        .send_string(&body)
+    else {
+        return Vec::new();
+    };
+    if resp.status() != 200 {
+        return Vec::new();
+    }
+    let mut bytes = Vec::new();
+    if resp
+        .into_reader()
+        .take(2 * 1024 * 1024)
+        .read_to_end(&mut bytes)
+        .is_err()
+    {
+        return Vec::new();
+    }
+    let Ok(parsed) = serde_json::from_slice::<YTInnerTubePlayerResp>(&bytes) else {
+        return Vec::new();
+    };
+    parsed
+        .captions
+        .and_then(|c| c.renderer)
+        .and_then(|r| r.caption_tracks)
+        .unwrap_or_default()
+}
+
+fn fetch_youtube_captions_waterfall(
+    video_id: &str,
+    browser_caption_url: &str,
+    preferred_lang: &str,
+    duration: f64,
+) -> Vec<LyricLine> {
+    const WEB_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36";
+
+    // Tier 1: Exact browser-signed caption track URL (already carries user's chosen language / tlang!)
+    if !browser_caption_url.is_empty()
+        && (browser_caption_url.starts_with("https://") || browser_caption_url.starts_with("http://"))
+    {
+        let lines = download_caption_url(browser_caption_url, WEB_UA, duration);
+        if !lines.is_empty() {
+            return lines;
+        }
+    }
+
+    // Tier 2: Resilient multi-client YouTube InnerTube (IOS first — avoids ANDROID LOGIN_REQUIRED!)
+    let clients: &[(&str, &str, &str, &str)] = &[
+        (
+            "IOS",
+            "20.10.4",
+            r#","deviceModel":"iPhone16,2""#,
+            "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
+        ),
+        (
+            "ANDROID",
+            "20.10.38",
+            r#","androidSdkVersion":30"#,
+            "com.google.android.youtube/20.10.38 (Linux; U; Android 11)",
+        ),
+        ("WEB_EMBEDDED_PLAYER", "1.20250301.01.00", "", WEB_UA),
+    ];
+
+    for &(cname, cver, extra, ua) in clients {
+        let tracks = query_innertube_caption_tracks(video_id, cname, cver, extra, ua);
+        if let Some(best) = select_best_yt_caption_track(&tracks, preferred_lang) {
+            if let Some(base_url) = best.base_url.as_deref() {
+                let lines = download_caption_url(base_url, ua, duration);
+                if !lines.is_empty() {
+                    return lines;
+                }
+            }
+        }
+    }
+
+    Vec::new()
 }
 
 #[cfg(test)]
@@ -1871,5 +2610,55 @@ mod tests {
         let sc_studio = composite_candidate_score(&studio, "Blinding Lights", "The Weeknd", 201.0, None);
         let sc_live = composite_candidate_score(&live, "Blinding Lights", "The Weeknd", 201.0, None);
         assert!(sc_studio > sc_live);
+    }
+
+    #[test]
+    fn test_parse_youtube_timedtext_srv3_thai_words_and_overlap_clamp() {
+        let srv3 = r#"<?xml version="1.0" encoding="utf-8" ?><timedtext format="3"><body>
+<p t="240" d="5960" w="1"><s ac="0">โทรศัพท์เนี่ย</s><s t="600" ac="0">เปลี่ยนแบตได้จริง</s><s t="1500" ac="0">เราจะต้องแลก</s></p>
+<p t="2500" d="500" w="1" a="1">
+</p>
+<p t="3000" d="4000" w="1"><s ac="0">กับอะไรบ้าง &amp;#39;มาดูกัน&amp;#39;</s></p>
+</body></timedtext>"#;
+        let lines = parse_youtube_timedtext(srv3, 300.0);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].text, "โทรศัพท์เนี่ยเปลี่ยนแบตได้จริงเราจะต้องแลก");
+        assert!((lines[0].time - 0.24).abs() < 0.01);
+        // Rolling overlap (0.24 + 5.96 = 6.20s) MUST clamp to next line start (3.00s)
+        assert!((lines[0].end_time - 3.0).abs() < 0.01);
+        assert_eq!(lines[0].words.len(), 3);
+        assert_eq!(lines[0].words[1].text, "เปลี่ยนแบตได้จริง");
+        assert!((lines[0].words[1].start_time - 0.84).abs() < 0.01);
+        assert_eq!(lines[1].text, "กับอะไรบ้าง 'มาดูกัน'");
+    }
+
+    #[test]
+    fn test_parse_youtube_timedtext_srv1_and_json3_and_lang_select() {
+        let srv1 = r#"<?xml version="1.0" encoding="utf-8" ?><transcript><text start="1.5" dur="3.0">Hello &amp;amp; welcome
+everyone</text><text start="5.0" dur="2.0">Second line</text></transcript>"#;
+        let l1 = parse_youtube_timedtext(srv1, 100.0);
+        assert_eq!(l1.len(), 2);
+        assert_eq!(l1[0].text, "Hello & welcome everyone");
+        assert!((l1[0].time - 1.5).abs() < 0.01);
+
+        let j3 = r#"{"events":[{"tStartMs":1000,"dDurationMs":2500,"segs":[{"utf8":"Hello "},{"utf8":"world","tOffsetMs":500}]},{"tStartMs":4000,"dDurationMs":1500,"segs":[{"utf8":"\n"}]}]}"#;
+        let l2 = parse_youtube_timedtext(j3, 100.0);
+        assert_eq!(l2.len(), 1);
+        assert_eq!(l2[0].text, "Hello world");
+        assert_eq!(l2[0].words.len(), 2);
+
+        let tracks = vec![
+            YTCaptionTrack { base_url: Some("u_en_asr".into()), language_code: Some("en".into()), kind: Some("asr".into()) },
+            YTCaptionTrack { base_url: Some("u_th_asr".into()), language_code: Some("th".into()), kind: Some("asr".into()) },
+            YTCaptionTrack { base_url: Some("u_th_man".into()), language_code: Some("th".into()), kind: None },
+        ];
+        assert_eq!(
+            select_best_yt_caption_track(&tracks, "th").and_then(|t| t.base_url.as_deref()),
+            Some("u_th_man")
+        );
+        assert_eq!(
+            select_best_yt_caption_track(&tracks, "en").and_then(|t| t.base_url.as_deref()),
+            Some("u_en_asr")
+        );
     }
 }

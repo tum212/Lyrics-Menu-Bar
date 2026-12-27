@@ -134,6 +134,24 @@ bool lyrics_core_lyrics_fetch(
     uintptr_t ctx,
     LyricsReadyCallback callback
 );
+bool lyrics_core_lyrics_fetch_youtube_captions(
+    LyricsCoreHandle *handle,
+    const char *video_id,
+    const char *caption_url,
+    const char *preferred_lang,
+    bool fallback_to_music_lyrics,
+    const char *track,
+    const char *artist,
+    const char *album,
+    double duration,
+    uintptr_t ctx,
+    LyricsReadyCallback callback
+);
+void lyrics_core_lyrics_set_live_caption(
+    LyricsCoreHandle *handle,
+    const char *text,
+    double current_time
+);
 bool lyrics_core_lyrics_is_loading(const LyricsCoreHandle *handle);
 int32_t lyrics_core_lyrics_get_status(const LyricsCoreHandle *handle);
 char *lyrics_core_lyrics_get_json(const LyricsCoreHandle *handle);

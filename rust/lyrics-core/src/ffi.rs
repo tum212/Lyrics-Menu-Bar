@@ -419,6 +419,61 @@ pub extern "C" fn lyrics_core_lyrics_fetch(
 }
 
 #[no_mangle]
+pub extern "C" fn lyrics_core_lyrics_fetch_youtube_captions(
+    handle: *mut LyricsCoreHandle,
+    video_id: *const c_char,
+    caption_url: *const c_char,
+    preferred_lang: *const c_char,
+    fallback_to_music_lyrics: bool,
+    track: *const c_char,
+    artist: *const c_char,
+    album: *const c_char,
+    duration: f64,
+    ctx: usize,
+    callback: Option<LyricsReadyCallback>,
+) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(core) = (unsafe { handle.as_ref() }) else {
+            return false;
+        };
+        let vid = unsafe { cstr_to_string(video_id) };
+        let curl = unsafe { cstr_to_string(caption_url) };
+        let plang = unsafe { cstr_to_string(preferred_lang) };
+        let t = unsafe { cstr_to_string(track) };
+        let a = unsafe { cstr_to_string(artist) };
+        let al = unsafe { cstr_to_string(album) };
+        core.lyrics.fetch_youtube_captions(
+            &vid,
+            &curl,
+            &plang,
+            fallback_to_music_lyrics,
+            &t,
+            &a,
+            &al,
+            duration,
+            ctx,
+            callback,
+        )
+    }))
+    .unwrap_or(false)
+}
+
+#[no_mangle]
+pub extern "C" fn lyrics_core_lyrics_set_live_caption(
+    handle: *mut LyricsCoreHandle,
+    text: *const c_char,
+    current_time: f64,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let Some(core) = (unsafe { handle.as_ref() }) else {
+            return;
+        };
+        let s = unsafe { cstr_to_string(text) };
+        core.lyrics.set_live_caption(&s, current_time);
+    }));
+}
+
+#[no_mangle]
 pub extern "C" fn lyrics_core_lyrics_is_loading(handle: *const LyricsCoreHandle) -> bool {
     catch_unwind(AssertUnwindSafe(|| {
         unsafe { handle.as_ref() }

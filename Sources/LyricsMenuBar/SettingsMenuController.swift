@@ -225,6 +225,7 @@ final class SettingsMenuController: NSObject {
         let showLyrics = ud.object(forKey: AppSettingKey.showLyrics) == nil ? true : ud.bool(forKey: AppSettingKey.showLyrics)
         let showAlbumArt = ud.object(forKey: AppSettingKey.showAlbumArt) == nil ? true : ud.bool(forKey: AppSettingKey.showAlbumArt)
         let lyricsFocusMode = ud.object(forKey: AppSettingKey.lyricsFocusMode) == nil ? true : ud.bool(forKey: AppSettingKey.lyricsFocusMode)
+        let youtubeCaptions = ud.object(forKey: AppSettingKey.youtubeCaptionsEnabled) == nil ? true : ud.bool(forKey: AppSettingKey.youtubeCaptionsEnabled)
         let lyricsMaxWidth = ud.object(forKey: AppSettingKey.lyricsMaxWidth) == nil ? 200 : ud.integer(forKey: AppSettingKey.lyricsMaxWidth)
         let isUltraLight = AppPerformance.isUltraLightMode
         let hapticIntensity = ud.integer(forKey: AppSettingKey.hapticIntensity)
@@ -263,6 +264,11 @@ final class SettingsMenuController: NSObject {
         focusItem.target = self
         focusItem.state = lyricsFocusMode ? .on : .off
         displayMenu.addItem(focusItem)
+
+        let ytCCItem = NSMenuItem(title: "YouTube Video Captions (CC)", action: #selector(toggleYouTubeCaptions), keyEquivalent: "")
+        ytCCItem.target = self
+        ytCCItem.state = youtubeCaptions ? .on : .off
+        displayMenu.addItem(ytCCItem)
 
         displayMenu.addItem(.separator())
         displayMenu.addItem(sectionHeader("Menu Bar Lyrics Width"))
@@ -526,6 +532,14 @@ final class SettingsMenuController: NSObject {
         let ud = UserDefaults.standard
         let current = ud.object(forKey: AppSettingKey.lyricsFocusMode) != nil ? ud.bool(forKey: AppSettingKey.lyricsFocusMode) : true
         ud.set(!current, forKey: AppSettingKey.lyricsFocusMode)
+    }
+
+    @objc private func toggleYouTubeCaptions() {
+        let ud = UserDefaults.standard
+        let current = ud.object(forKey: AppSettingKey.youtubeCaptionsEnabled) != nil ? ud.bool(forKey: AppSettingKey.youtubeCaptionsEnabled) : true
+        ud.set(!current, forKey: AppSettingKey.youtubeCaptionsEnabled)
+        LyricsCoreEngine.shared.refreshCurrentTrackLyricsOrCaptions()
+        MusicIPCBridge.shared.pollActivePlayer()
     }
 
     @objc private func toggleLyrics() {

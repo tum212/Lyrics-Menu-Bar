@@ -175,6 +175,7 @@ public enum AppSettingKey {
     // Lyrics & Focus
     public static let lyricsFocusMode = "lyricsFocusMode"
     public static let lyricsMaxWidth = "lyricsMaxWidth"
+    public static let youtubeCaptionsEnabled = "youtubeCaptionsEnabled"
 
     // Visibility & UI
     public static let showLyrics = "showLyrics"
@@ -212,6 +213,7 @@ public enum AppDefaults {
             AppSettingKey.glassFrostLevel: GlassFrostSetting.defaultPercent,
             AppSettingKey.lyricsFocusMode: true,
             AppSettingKey.lyricsMaxWidth: 200,
+            AppSettingKey.youtubeCaptionsEnabled: true,
             AppSettingKey.showLyrics: true,
             AppSettingKey.showAlbumArt: true,
             AppSettingKey.audioFeaturesEnabled: supportsTap && !defaultUltraLight,
